@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowManager
@@ -36,15 +37,15 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
         refreshAppIndex()
         agent = VisionAgentEngine(this, scope)
         overlay = FloatingOverlayManager(this, agent!!)
-        overlay?.show()
+        if (Settings.canDrawOverlays(this)) {
+            overlay?.show()
+        }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Live UI state is queried on demand for minimal battery overhead
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 
     override fun onInterrupt() {
-        agent?.stopCurrentTask("Interrupted by system")
+        agent?.stopCurrentTask("Interrupted")
     }
 
     override fun onDestroy() {
@@ -55,18 +56,12 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
         instance = null
     }
 
-    fun showFloatingBar() {
-        overlay?.show()
-    }
-
-    fun updateStatus(text: String) {
-        overlay?.setStatus(text)
-    }
-
-    fun showTapHighlight(xPx: Float, yPx: Float, label: String = "") {
-        overlay?.showHighlightCircle(xPx, yPx, label)
-    }
-
+    fun showFloatingBar() { overlay?.show() }
+    fun reloadVoiceSettings() { overlay?.reloadSettings() }
+    fun updateStatus(text: String) { overlay?.setStatus(text) }
+    fun speak(text: String) { overlay?.speak(text) }
+    fun setWorking(active: Boolean) { overlay?.setWorking(active) }
+    fun showTapHighlight(xPx: Float, yPx: Float, label: String = "") { overlay?.showHighlightCircle(xPx, yPx, label) }
     fun askUserConfirmation(reason: String, detail: String, onResult: (Boolean, String?) -> Unit) {
         overlay?.showSafetyDialog(reason, detail, onResult)
     }
@@ -116,7 +111,7 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
             ?: return "App not found: $query"
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(launch)
-        return "Opened $pkg"
+        return "Opened $query"
     }
 
     suspend fun captureScreenJpeg(maxWidth: Int = 540, quality: Int = 55): ByteArray? =
@@ -133,18 +128,13 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
                         try {
                             val hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
                             screenshot.hardwareBuffer.close()
-                            if (hw == null) {
-                                cont.resume(null)
-                                return
-                            }
+                            if (hw == null) { cont.resume(null); return }
                             val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
                             hw.recycle()
                             val scaled = if (soft.width > maxWidth) {
                                 val newH = (soft.height.toFloat() * maxWidth / soft.width).toInt().coerceAtLeast(1)
                                 Bitmap.createScaledBitmap(soft, maxWidth, newH, true).also { soft.recycle() }
-                            } else {
-                                soft
-                            }
+                            } else soft
                             val out = ByteArrayOutputStream()
                             scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
                             scaled.recycle()
@@ -153,15 +143,11 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
                             cont.resume(null)
                         }
                     }
-
-                    override fun onFailure(errorCode: Int) {
-                        cont.resume(null)
-                    }
+                    override fun onFailure(errorCode: Int) { cont.resume(null) }
                 }
             )
         }
 
-    /** Compact summary of visible clickable/editable UI nodes for extra precision. */
     fun dumpCompactUiTree(maxItems: Int = 35): String {
         val root = rootInActiveWindow ?: return ""
         val (w, h) = getScreenSize()
@@ -174,7 +160,15 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
                 node.getBoundsInScreen(r)
                 val cx = ((r.centerX().toDouble() / w) * 1000).toInt().coerceIn(0, 1000)
                 val cy = ((r.centerY().toDouble() / h) * 1000).toInt().coerceIn(0, 1000)
-                val tag = if (node.isEditable) "INPUT" else if (node.isClickable) "BTN" else "TXT"
+                val low = label.lowercase()
+                val isMic = low.contains("voice search") || low.contains("search by voice") ||
+                    low.contains("microphone") || low == "mic" || low.contains("voice input")
+                val tag = when {
+                    isMic -> "MIC-DO-NOT-TAP"
+                    node.isEditable -> "INPUT"
+                    node.isClickable -> "BTN"
+                    else -> "TXT"
+                }
                 lines.add("[$tag ($cx,$cy)] ${label.take(36)}")
             }
             for (i in 0 until node.childCount) {
@@ -198,10 +192,7 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     suspend fun performSwipe(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Long = 260L): String {
         val (px1, py1) = normToPx(x1, y1)
         val (px2, py2) = normToPx(x2, y2)
-        val path = Path().apply {
-            moveTo(px1, py1)
-            lineTo(px2, py2)
-        }
+        val path = Path().apply { moveTo(px1, py1); lineTo(px2, py2) }
         val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(100L, 1500L))
         dispatchGestureAwait(GestureDescription.Builder().addStroke(stroke).build())
         return "swipe(${px1.toInt()},${py1.toInt()}->${px2.toInt()},${py2.toInt()})"
@@ -211,6 +202,7 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return "type_failed(no_window)"
         val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
         if (target != null) {
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
@@ -251,7 +243,6 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (cont.isActive) cont.resume(true)
                 }
-
                 override fun onCancelled(gestureDescription: GestureDescription?) {
                     if (cont.isActive) cont.resume(false)
                 }

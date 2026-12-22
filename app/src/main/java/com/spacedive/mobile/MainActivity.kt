@@ -8,21 +8,30 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import android.text.InputType
 import android.view.Gravity
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusView: TextView
     private lateinit var apiKeyInput: EditText
+    private lateinit var wakeWordInput: EditText
     private lateinit var instructionsInput: EditText
     private lateinit var providerSpinner: Spinner
     private lateinit var speedSpinner: Spinner
     private lateinit var langSpinner: Spinner
+    private lateinit var voiceSpinner: Spinner
+    private lateinit var voicePresetSpinner: Spinner
+    private lateinit var handsFreeCheck: CheckBox
+
+    private var tts: TextToSpeech? = null
+    private var voiceNames: List<String> = listOf("")
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -31,40 +40,35 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F17"))
-        }
+        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B0F17")) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 72, 48, 72)
         }
         scroll.addView(root)
 
-        val title = TextView(this).apply {
+        root.addView(TextView(this).apply {
             text = "SpaceDive"
             textSize = 28f
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, 8)
-        }
-        val subtitle = TextView(this).apply {
-            text = "Voice & Vision Android Agent — works on 5G/mobile data & Wi-Fi with zero ADB."
+        })
+        root.addView(TextView(this).apply {
+            text = "Dynamic Island Hands-Free Action Agent — always active on 5G & Wi-Fi."
             textSize = 14f
             setTextColor(Color.parseColor("#9CA3AF"))
-            setPadding(0, 0, 0, 32)
-        }
+            setPadding(0, 0, 0, 28)
+        })
+
         statusView = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.parseColor("#E5E7EB"))
-            setPadding(32, 28, 32, 28)
+            setPadding(32, 24, 32, 24)
             background = cardBg("#161E2E")
         }
-
-        root.addView(title)
-        root.addView(subtitle)
         root.addView(statusView)
-        root.addView(spacer(24))
+        root.addView(spacer(20))
 
-        // API Key
         root.addView(label("API Key (Gemini or OpenAI)"))
         apiKeyInput = EditText(this).apply {
             hint = "Paste GEMINI_API_KEY or OPENAI_API_KEY"
@@ -72,60 +76,92 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#6B7280"))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setPadding(32, 28, 32, 28)
+            setPadding(32, 26, 32, 26)
             background = cardBg("#161E2E")
         }
         root.addView(apiKeyInput)
-        root.addView(spacer(16))
+        root.addView(spacer(14))
 
-        // Provider
         root.addView(label("Vision Provider"))
         providerSpinner = spinner(listOf("gemini", "openai"), Prefs.getProvider(this))
         root.addView(providerSpinner)
-        root.addView(spacer(16))
+        root.addView(spacer(14))
 
-        // Action Speed
         root.addView(label("Action Speed"))
         speedSpinner = spinner(listOf("fast", "balanced", "deliberate"), Prefs.getSpeed(this))
         root.addView(speedSpinner)
-        root.addView(spacer(16))
+        root.addView(spacer(14))
 
-        // Voice Language (English India / Telugu / Hindi)
         root.addView(label("Voice Recognition Language"))
         langSpinner = spinner(listOf("en-IN", "te-IN", "hi-IN", "en-US"), Prefs.getVoiceLang(this))
         root.addView(langSpinner)
-        root.addView(spacer(16))
+        root.addView(spacer(14))
 
-        // Custom Instructions
+        root.addView(label("Assistant Voice"))
+        voiceSpinner = spinner(listOf("System Default"), "System Default")
+        root.addView(voiceSpinner)
+        root.addView(spacer(14))
+
+        root.addView(label("Voice Tone / Speed"))
+        voicePresetSpinner = spinner(listOf("Normal", "Deep", "Bright", "Fast"), Prefs.getVoicePreset(this))
+        root.addView(voicePresetSpinner)
+        root.addView(spacer(12))
+
+        root.addView(actionButton("🔊 Test Voice", "#1F2937") {
+            saveAll()
+            testVoice()
+        })
+        root.addView(spacer(18))
+
+        handsFreeCheck = CheckBox(this).apply {
+            text = "Hands-Free Always Listening (Long-Distance)"
+            isChecked = Prefs.isHandsFree(this@MainActivity)
+            setTextColor(Color.WHITE)
+            textSize = 14f
+        }
+        root.addView(handsFreeCheck)
+        root.addView(spacer(10))
+
+        root.addView(label("Wake Word (leave blank to respond without wake word)"))
+        wakeWordInput = EditText(this).apply {
+            hint = "spacedive"
+            setText(Prefs.getWakeWord(this@MainActivity))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setPadding(32, 24, 32, 24)
+            background = cardBg("#161E2E")
+        }
+        root.addView(wakeWordInput)
+        root.addView(spacer(14))
+
         root.addView(label("Custom Standing Instructions"))
         instructionsInput = EditText(this).apply {
-            hint = "e.g. Prefer Blinkit for groceries, WhatsApp over SMS, respond in Telugu/English"
+            hint = "e.g. respond in telugu, prefer Blinkit for groceries"
             setText(Prefs.getCustomInstructions(this@MainActivity))
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#6B7280"))
-            setPadding(32, 28, 32, 28)
+            setPadding(32, 24, 32, 24)
             background = cardBg("#161E2E")
         }
         root.addView(instructionsInput)
-        root.addView(spacer(24))
+        root.addView(spacer(20))
 
-        // Permission & Action Buttons
         root.addView(actionButton("1. Grant Mic & Camera Permissions", "#1F2937") {
             permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
         })
-        root.addView(spacer(12))
+        root.addView(spacer(10))
 
         root.addView(actionButton("2. Allow Floating Overlay Permission", "#1F2937") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
-        root.addView(spacer(12))
+        root.addView(spacer(10))
 
         root.addView(actionButton("3. Enable SpaceDive Accessibility Service", "#1F2937") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
-        root.addView(spacer(20))
+        root.addView(spacer(18))
 
-        root.addView(actionButton("Save & Launch Floating SpaceDive Bar", "#2563EB") {
+        root.addView(actionButton("Save & Launch Dynamic Island", "#2563EB") {
             saveAll()
             val svc = SpaceDiveAccessibilityService.instance
             if (!Settings.canDrawOverlays(this)) {
@@ -137,15 +173,17 @@ class MainActivity : AppCompatActivity() {
                 return@actionButton
             }
             if (Prefs.getApiKey(this).isBlank()) {
-                Toast.makeText(this, "Paste your Gemini or OpenAI API key first", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Paste your API key first", Toast.LENGTH_LONG).show()
                 return@actionButton
             }
             svc.showFloatingBar()
-            Toast.makeText(this, "SpaceDive floating bar is live!", Toast.LENGTH_SHORT).show()
+            svc.reloadVoiceSettings()
+            Toast.makeText(this, "SpaceDive Dynamic Island is live!", Toast.LENGTH_SHORT).show()
             moveTaskToBack(true)
         })
 
         setContentView(scroll)
+        loadAvailableVoices()
     }
 
     override fun onResume() {
@@ -153,11 +191,65 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        tts?.shutdown()
+    }
+
+    private fun loadAvailableVoices() {
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val all = tts?.voices.orEmpty()
+                    .filter { !it.isNetworkConnectionRequired }
+                    .sortedWith(compareBy<android.speech.tts.Voice>(
+                        { val tag = it.locale.toLanguageTag(); if (tag.startsWith("te") || tag == "en-IN" || tag.startsWith("hi")) 0 else 1 },
+                        { it.locale.toLanguageTag() },
+                        { it.name }
+                    ))
+                    .take(25)
+                val labels = mutableListOf("System Default")
+                val names = mutableListOf("")
+                for (v in all) {
+                    labels.add("${v.locale.toLanguageTag()} • ${v.name.takeLast(14)}")
+                    names.add(v.name)
+                }
+                voiceNames = names
+                runOnUiThread {
+                    voiceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
+                    val saved = Prefs.getVoiceName(this)
+                    val idx = names.indexOf(saved)
+                    if (idx >= 0) voiceSpinner.setSelection(idx)
+                }
+            }
+        }
+    }
+
+    private fun testVoice() {
+        val engine = tts ?: return
+        engine.language = Locale.forLanguageTag(Prefs.getVoiceLang(this))
+        val chosen = Prefs.getVoiceName(this)
+        if (chosen.isNotEmpty()) {
+            engine.voices?.firstOrNull { it.name == chosen }?.let { engine.voice = it }
+        }
+        when (Prefs.getVoicePreset(this)) {
+            "Deep" -> { engine.setPitch(0.75f); engine.setSpeechRate(0.95f) }
+            "Bright" -> { engine.setPitch(1.25f); engine.setSpeechRate(1.05f) }
+            "Fast" -> { engine.setPitch(1.0f); engine.setSpeechRate(1.30f) }
+            else -> { engine.setPitch(1.0f); engine.setSpeechRate(1.0f) }
+        }
+        engine.speak("SpaceDive is ready for your command.", TextToSpeech.QUEUE_FLUSH, null, "test")
+    }
+
     private fun saveAll() {
         Prefs.setApiKey(this, apiKeyInput.text.toString())
         Prefs.setProvider(this, providerSpinner.selectedItem.toString())
         Prefs.setSpeed(this, speedSpinner.selectedItem.toString())
         Prefs.setVoiceLang(this, langSpinner.selectedItem.toString())
+        val vIdx = voiceSpinner.selectedItemPosition
+        if (vIdx in voiceNames.indices) Prefs.setVoiceName(this, voiceNames[vIdx])
+        Prefs.setVoicePreset(this, voicePresetSpinner.selectedItem.toString())
+        Prefs.setHandsFree(this, handsFreeCheck.isChecked)
+        Prefs.setWakeWord(this, wakeWordInput.text.toString())
         Prefs.setCustomInstructions(this, instructionsInput.text.toString())
     }
 
@@ -195,7 +287,7 @@ class MainActivity : AppCompatActivity() {
         textSize = 15f
         setTextColor(Color.WHITE)
         gravity = Gravity.CENTER
-        setPadding(32, 30, 32, 30)
+        setPadding(32, 28, 32, 28)
         background = cardBg(hex)
         setOnClickListener { onClick() }
     }

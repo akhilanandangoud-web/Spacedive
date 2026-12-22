@@ -29,21 +29,23 @@ class VisionAgentEngine(
     )
 
     private val systemPrompt = """
-You are SpaceDive, a fast real-time Android assistant that understands English, Telugu, and Hinglish.
+You are SpaceDive, a fast real-time Android Action Agent (like OpenAI Skydive) that understands English, Telugu, and Hinglish.
+You are ALWAYS in Action Mode and execute tasks directly on screen.
 You receive a live screenshot + compact UI node coordinates (0-1000 scale).
 Return ONLY one JSON object:
-{"thought":"brief","action":"tap|long_press|swipe|type|key|open_app|wait|guide|done","x":500,"y":500,"x2":500,"y2":200,"duration_ms":250,"text":"","press_enter":false,"key":"BACK","app":"","message":"","requires_confirmation":false}
+{"thought":"brief","action":"tap|long_press|swipe|type|key|open_app|wait|done","x":500,"y":500,"x2":500,"y2":200,"duration_ms":250,"text":"","press_enter":false,"key":"BACK","app":"","message":"","requires_confirmation":false}
 
-Rules:
-- Open apps directly with action="open_app" and the app's name (e.g. "Blinkit", "Instagram", "YouTube", "Gmail", "CapCut").
+Critical Rules:
+- Open apps directly with action="open_app" and the app's name (e.g. "YouTube", "Blinkit", "Instagram", "Gmail", "CapCut").
+- KEYBOARD SEARCH ONLY: NEVER tap any microphone, voice-search, or [MIC-DO-NOT-TAP] icon inside any app! To search in YouTube, Blinkit, Instagram, Chrome, etc., ALWAYS tap the text search box ([INPUT]) or magnifying glass icon, then use action="type" with press_enter=true so it searches by keyboard.
 - Use the provided UI node coordinates when available for pinpoint taps.
 - Set requires_confirmation=true before sending messages, posting comments, deleting, paying, or placing orders.
-- If MODE is GUIDE ONLY, use action="guide" with x, y and a short message instead of tapping.
-- When finished, return action="done" with a concise message.
+- When finished, return action="done" with a short friendly spoken message.
 """.trimIndent()
 
+    fun isBusy(): Boolean = activeJob?.isActive == true
+
     fun submitUserPrompt(prompt: String) {
-        // Mid-task steering if a task is already running!
         if (activeJob?.isActive == true) {
             synchronized(steeringQueue) { steeringQueue.add(prompt) }
             service.updateStatus("Steering: $prompt")
@@ -56,81 +58,84 @@ Rules:
     fun stopCurrentTask(reason: String) {
         activeJob?.cancel()
         activeJob = null
+        service.setWorking(false)
         service.updateStatus(reason)
     }
 
     private suspend fun runTaskLoop(goal: String) {
-        // Instant local fast-path for simple "open <app>" / "go home" / "back" / "scroll"
-        if (!Prefs.isGuideMode(service) && tryFastPath(goal)) return
+        service.setWorking(true)
+        try {
+            if (tryFastPath(goal)) return
 
-        val history = mutableListOf<String>()
-        val delayMs = when (Prefs.getSpeed(service)) {
-            "deliberate" -> 1000L
-            "balanced" -> 350L
-            else -> 100L
-        }
-
-        service.updateStatus("Starting: $goal")
-
-        for (step in 1..20) {
-            if (!currentCoroutineContext().isActive) return
-            val jpeg = service.captureScreenJpeg()
-            if (jpeg == null) {
-                service.updateStatus("Screen capture failed (Android 11+ required)")
-                return
-            }
-            val uiTree = service.dumpCompactUiTree()
-            val steers = synchronized(steeringQueue) { steeringQueue.toList() }
-
-            val plan = try {
-                withContext(Dispatchers.IO) { callVisionApi(goal, jpeg, uiTree, history, steers) }
-            } catch (e: Exception) {
-                service.updateStatus("API error: ${e.message?.take(60)}")
-                return
+            val history = mutableListOf<String>()
+            val delayMs = when (Prefs.getSpeed(service)) {
+                "deliberate" -> 900L
+                "balanced" -> 350L
+                else -> 120L
             }
 
-            val action = plan.optString("action", "done").lowercase()
-            val thought = plan.optString("thought", "")
-            val msg = plan.optString("message", "")
-            service.updateStatus("Step $step: ${msg.ifEmpty { thought }.take(70)}")
+            service.updateStatus("Starting: $goal")
 
-            if (action == "done") {
-                service.updateStatus(msg.ifEmpty { "Done!" })
-                return
-            }
-
-            if (action == "guide") {
-                val (px, py) = service.normToPx(plan.optDouble("x", 500.0), plan.optDouble("y", 500.0))
-                service.showTapHighlight(px, py, msg.ifEmpty { "Tap here" })
-                return
-            }
-
-            if (isRisky(plan)) {
-                val allowed = awaitConfirmation("Action: $action", msg.ifEmpty { thought })
-                if (!allowed) {
-                    service.updateStatus("Action cancelled")
+            for (step in 1..20) {
+                if (!currentCoroutineContext().isActive) return
+                val jpeg = service.captureScreenJpeg()
+                if (jpeg == null) {
+                    service.updateStatus("Screen capture failed")
                     return
                 }
-            }
+                val uiTree = service.dumpCompactUiTree()
+                val steers = synchronized(steeringQueue) { steeringQueue.toList() }
 
-            val result = when (action) {
-                "open_app" -> service.openAppByName(plan.optString("app", ""))
-                "tap" -> service.performTap(plan.optDouble("x", 500.0), plan.optDouble("y", 500.0))
-                "long_press" -> service.performTap(plan.optDouble("x", 500.0), plan.optDouble("y", 500.0), 650L)
-                "swipe" -> service.performSwipe(
-                    plan.optDouble("x", 500.0), plan.optDouble("y", 780.0),
-                    plan.optDouble("x2", 500.0), plan.optDouble("y2", 220.0),
-                    plan.optLong("duration_ms", 260L)
-                )
-                "type" -> service.performType(plan.optString("text", ""), plan.optBoolean("press_enter", false))
-                "key" -> service.performSystemKey(plan.optString("key", "BACK"))
-                "wait" -> { delay(plan.optLong("duration_ms", 600L).coerceIn(200L, 3000L)); "wait" }
-                else -> "noop"
+                val plan = try {
+                    withContext(Dispatchers.IO) { callVisionApi(goal, jpeg, uiTree, history, steers) }
+                } catch (e: Exception) {
+                    service.updateStatus("API error: ${e.message?.take(50)}")
+                    return
+                }
+
+                val action = plan.optString("action", "done").lowercase()
+                val thought = plan.optString("thought", "")
+                val msg = plan.optString("message", "")
+                service.updateStatus("Step $step: ${msg.ifEmpty { thought }.take(46)}")
+
+                if (action == "done") {
+                    val doneMsg = msg.ifEmpty { "Done!" }
+                    service.updateStatus(doneMsg)
+                    service.speak(doneMsg)
+                    return
+                }
+
+                if (isRisky(plan)) {
+                    val allowed = awaitConfirmation("Action: $action", msg.ifEmpty { thought })
+                    if (!allowed) {
+                        service.updateStatus("Cancelled")
+                        service.speak("Cancelled")
+                        return
+                    }
+                }
+
+                val result = when (action) {
+                    "open_app" -> service.openAppByName(plan.optString("app", ""))
+                    "tap" -> service.performTap(plan.optDouble("x", 500.0), plan.optDouble("y", 500.0))
+                    "long_press" -> service.performTap(plan.optDouble("x", 500.0), plan.optDouble("y", 500.0), 650L)
+                    "swipe" -> service.performSwipe(
+                        plan.optDouble("x", 500.0), plan.optDouble("y", 780.0),
+                        plan.optDouble("x2", 500.0), plan.optDouble("y2", 220.0),
+                        plan.optLong("duration_ms", 260L)
+                    )
+                    "type" -> service.performType(plan.optString("text", ""), plan.optBoolean("press_enter", false))
+                    "key" -> service.performSystemKey(plan.optString("key", "BACK"))
+                    "wait" -> { delay(plan.optLong("duration_ms", 600L).coerceIn(200L, 3000L)); "wait" }
+                    else -> "noop"
+                }
+                history.add("$step: $result ($thought)")
+                delay(delayMs)
             }
-            history.add("$step: $result ($thought)")
-            delay(delayMs)
+            service.updateStatus("Reached max steps")
+            service.speak("Reached max steps")
+        } finally {
+            service.setWorking(false)
         }
-        service.updateStatus("Reached max steps (20)")
     }
 
     private suspend fun tryFastPath(goal: String): Boolean {
@@ -146,6 +151,7 @@ Rules:
         if (m != null && !g.contains(" and ") && !g.contains(" to ")) {
             val res = service.openAppByName(m.groupValues[1])
             service.updateStatus(res)
+            service.speak(res)
             return true
         }
         return false
@@ -177,7 +183,6 @@ Rules:
 
         val prompt = buildString {
             appendLine("GOAL: $goal")
-            if (Prefs.isGuideMode(service)) appendLine("MODE: GUIDE ONLY")
             val rules = Prefs.getCustomInstructions(service)
             if (rules.isNotBlank()) appendLine("CUSTOM RULES: $rules")
             if (steers.isNotEmpty()) appendLine("LIVE STEERING: ${steers.takeLast(3).joinToString(" | ")}")
@@ -185,42 +190,56 @@ Rules:
             if (uiTree.isNotBlank()) appendLine("UI NODES:\n$uiTree")
         }
 
-        val provider = Prefs.getProvider(service)
-        return if (provider == "openai") callOpenAi(apiKey, prompt, b64) else callGemini(apiKey, prompt, b64)
+        return if (Prefs.getProvider(service) == "openai") callOpenAi(apiKey, prompt, b64) else callGemini(apiKey, prompt, b64)
     }
 
     private fun callGemini(apiKey: String, prompt: String, b64: String): JSONObject {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
-        val body = JSONObject().apply {
-            put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
-            put("contents", JSONArray().put(JSONObject().apply {
-                put("role", "user")
-                put("parts", JSONArray().apply {
-                    put(JSONObject().put("text", prompt))
-                    put(JSONObject().put("inlineData", JSONObject().apply {
-                        put("mimeType", "image/jpeg")
-                        put("data", b64)
-                    }))
-                })
-            }))
-            put("generationConfig", JSONObject().apply {
+        val models = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+        var lastError = "No response"
+        for (model in models) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+            val genCfg = JSONObject().apply {
                 put("temperature", 0.0)
                 put("maxOutputTokens", 200)
                 put("responseMimeType", "application/json")
-                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-            })
+                if (model.startsWith("gemini-2.5")) {
+                    put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                }
+            }
+            val body = JSONObject().apply {
+                put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+                put("contents", JSONArray().put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().put("text", prompt))
+                        put(JSONObject().put("inlineData", JSONObject().apply {
+                            put("mimeType", "image/jpeg")
+                            put("data", b64)
+                        }))
+                    })
+                }))
+                put("generationConfig", genCfg)
+            }
+            val req = Request.Builder()
+                .url(url)
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val root = JSONObject(resp.body?.string().orEmpty())
+                    val text = root.getJSONArray("candidates").getJSONObject(0)
+                        .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+                    return JSONObject(text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim())
+                }
+                lastError = "HTTP ${resp.code} ($model)"
+                if (resp.code == 503 || resp.code == 429 || resp.code == 500 || resp.code == 404) {
+                    Thread.sleep(600L)
+                } else {
+                    error(lastError)
+                }
+            }
         }
-        val req = Request.Builder()
-            .url(url)
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            val root = JSONObject(resp.body?.string().orEmpty())
-            val text = root.getJSONArray("candidates").getJSONObject(0)
-                .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
-            return JSONObject(text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim())
-        }
+        error(lastError)
     }
 
     private fun callOpenAi(apiKey: String, prompt: String, b64: String): JSONObject {
@@ -239,7 +258,7 @@ Rules:
             })
         }
         val req = Request.Builder()
-            .url("https://api.openai.com/v1/chat/completions")
+            .url("[https://api.openai.com/v1/chat/completions](https://api.openai.com/v1/chat/completions)")
             .header("Authorization", "Bearer $apiKey")
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()

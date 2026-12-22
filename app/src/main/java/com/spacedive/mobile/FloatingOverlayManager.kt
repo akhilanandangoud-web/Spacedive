@@ -4,19 +4,20 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.*
 import android.widget.*
+import java.util.Locale
 
-/**
- * Draws the SpaceDive-style floating pill bar at the top of any Android app,
- * plus live tap-circle highlights, big on-screen text callouts, and safety dialogs.
- */
 class FloatingOverlayManager(
     private val service: SpaceDiveAccessibilityService,
     private val agent: VisionAgentEngine
@@ -24,120 +25,427 @@ class FloatingOverlayManager(
     private val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var barView: View? = null
+    private var islandRoot: LinearLayout? = null
+    private var islandBg: GradientDrawable? = null
+    private var islandParams: WindowManager.LayoutParams? = null
+    private var controlsRow: LinearLayout? = null
     private var statusText: TextView? = null
+    private var miniStopBtn: TextView? = null
     private var promptInput: EditText? = null
-    private var guideBtn: TextView? = null
-    private var micBtn: TextView? = null
     private var highlightView: HighlightOverlayView? = null
     private var safetyView: View? = null
+
     private var speechRecognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var isSpeaking = false
+    private var isListening = false
+    private var isExpanded = false
+    private var isWorking = false
+    private var directUntilMs = 0L
+
+    private val restartRunnable = Runnable { startListeningInternal() }
+    private val collapseRunnable = Runnable {
+        if (!isExpanded && !isWorking) {
+            statusText?.visibility = View.GONE
+            miniStopBtn?.visibility = View.GONE
+            updateIslandWindow()
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * service.resources.displayMetrics.density).toInt()
 
     fun show() {
-        if (barView != null) return
-        val container = LinearLayout(service).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(24, 18, 24, 18)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EE111827"))
-                cornerRadius = 40f
-                setStroke(2, Color.parseColor("#3B82F6"))
+        mainHandler.post {
+            if (islandRoot != null) {
+                reloadSettings()
+                return@post
             }
-        }
+            initTts()
 
-        // Top row: Mic | Prompt Input | Send | Guide | Stop
-        val row = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        micBtn = pillButton("🎙", "#2563EB") { startVoiceInput() }
-        promptInput = EditText(service).apply {
-            hint = "Tell SpaceDive..."
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#9CA3AF"))
-            setBackgroundColor(Color.TRANSPARENT)
-            setSingleLine(true)
-            setPadding(16, 8, 16, 8)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val goBtn = pillButton("▶", "#10B981") {
-            val cmd = promptInput?.text?.toString()?.trim().orEmpty()
-            if (cmd.isNotEmpty()) {
-                promptInput?.setText("")
-                agent.submitUserPrompt(cmd)
+            val bg = GradientDrawable().apply {
+                setColor(Color.parseColor("#F5000000"))
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(2), Color.parseColor("#3B82F6"))
             }
-        }
-        guideBtn = pillButton(if (Prefs.isGuideMode(service)) "👁" else "⚡", "#374151") {
-            val next = !Prefs.isGuideMode(service)
-            Prefs.setGuideMode(service, next)
-            guideBtn?.text = if (next) "👁" else "⚡"
-            setStatus(if (next) "Guide Mode ON (highlights only)" else "Action Mode ON")
-        }
-        val stopBtn = pillButton("■", "#DC2626") {
-            agent.stopCurrentTask("Stopped by user")
-        }
+            islandBg = bg
 
-        row.addView(micBtn)
-        row.addView(promptInput)
-        row.addView(goBtn)
-        row.addView(guideBtn)
-        row.addView(stopBtn)
+            val root = LinearLayout(service).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                background = bg
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
 
-        statusText = TextView(service).apply {
-            text = "SpaceDive ready — tap 🎙 or type"
-            textSize = 12f
-            setTextColor(Color.parseColor("#D1D5DB"))
-            setPadding(8, 8, 8, 0)
-        }
+            val topRow = LinearLayout(service).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
 
-        container.addView(row)
-        container.addView(statusText)
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 90
-        }
-
-        // Allow dragging vertically by statusText
-        var startY = 0
-        var touchY = 0f
-        statusText?.setOnTouchListener { _, ev ->
-            when (ev.action) {
-                MotionEvent.ACTION_DOWN -> { startY = params.y; touchY = ev.rawY; true }
-                MotionEvent.ACTION_MOVE -> {
-                    params.y = (startY + (ev.rawY - touchY)).toInt().coerceAtLeast(40)
-                    wm.updateViewLayout(container, params)
+            val logoView = ImageView(service).apply {
+                setImageResource(R.mipmap.ic_launcher_round)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+                setOnClickListener { toggleExpanded() }
+                setOnLongClickListener {
+                    val next = !Prefs.isHandsFree(service)
+                    Prefs.setHandsFree(service, next)
+                    if (next) {
+                        speak("Hands free on")
+                        scheduleHandsFreeRestart(900L)
+                    } else {
+                        stopListeningInternal()
+                        speak("Hands free off")
+                    }
+                    updateRingColor()
                     true
                 }
-                else -> false
+            }
+
+            controlsRow = LinearLayout(service).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                visibility = View.GONE
+            }
+
+            promptInput = EditText(service).apply {
+                hint = "Ask SpaceDive..."
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#9CA3AF"))
+                setBackgroundColor(Color.TRANSPARENT)
+                setSingleLine(true)
+                setPadding(dp(8), dp(2), dp(6), dp(2))
+                layoutParams = LinearLayout.LayoutParams(dp(150), LinearLayout.LayoutParams.WRAP_CONTENT)
+            }
+
+            val goBtn = miniBtn("▶", "#10B981") {
+                val cmd = promptInput?.text?.toString()?.trim().orEmpty()
+                if (cmd.isNotEmpty()) {
+                    promptInput?.setText("")
+                    collapse()
+                    agent.submitUserPrompt(cmd)
+                }
+            }
+            val micBtn = miniBtn("🎙", "#2563EB") {
+                directUntilMs = System.currentTimeMillis() + 12000L
+                collapse()
+                startListeningInternal(forceDirect = true)
+            }
+            val stopBtn = miniBtn("■", "#DC2626") {
+                agent.stopCurrentTask("Stopped")
+                collapse()
+            }
+
+            controlsRow?.addView(promptInput)
+            controlsRow?.addView(goBtn)
+            controlsRow?.addView(micBtn)
+            controlsRow?.addView(stopBtn)
+
+            miniStopBtn = miniBtn("■", "#DC2626") {
+                agent.stopCurrentTask("Stopped")
+            }.apply { visibility = View.GONE }
+
+            topRow.addView(logoView)
+            topRow.addView(controlsRow)
+            topRow.addView(miniStopBtn)
+
+            statusText = TextView(service).apply {
+                textSize = 11f
+                setTextColor(Color.parseColor("#E5E7EB"))
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                maxLines = 1
+                visibility = View.GONE
+            }
+
+            root.addView(topRow)
+            root.addView(statusText)
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(6)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+
+            islandParams = params
+            islandRoot = root
+            wm.addView(root, params)
+            updateRingColor()
+
+            if (Prefs.isHandsFree(service)) {
+                scheduleHandsFreeRestart(800L)
             }
         }
-
-        wm.addView(container, params)
-        barView = container
     }
 
     fun hide() {
-        barView?.let { runCatching { wm.removeView(it) } }
-        barView = null
+        mainHandler.removeCallbacksAndMessages(null)
+        stopListeningInternal()
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+        islandRoot?.let { runCatching { wm.removeView(it) } }
+        islandRoot = null
         highlightView?.let { runCatching { wm.removeView(it) } }
         highlightView = null
         safetyView?.let { runCatching { wm.removeView(it) } }
         safetyView = null
-        speechRecognizer?.destroy()
-        speechRecognizer = null
+    }
+
+    fun reloadSettings() {
+        mainHandler.post {
+            applyVoiceSettings()
+            if (Prefs.isHandsFree(service)) {
+                scheduleHandsFreeRestart(400L)
+            } else {
+                stopListeningInternal()
+            }
+            updateRingColor()
+        }
+    }
+
+    fun setWorking(active: Boolean) {
+        mainHandler.post {
+            isWorking = active
+            if (active) {
+                mainHandler.removeCallbacks(collapseRunnable)
+                miniStopBtn?.visibility = if (isExpanded) View.GONE else View.VISIBLE
+            } else {
+                miniStopBtn?.visibility = View.GONE
+                mainHandler.postDelayed(collapseRunnable, 2200L)
+            }
+            updateRingColor()
+            updateIslandWindow()
+        }
     }
 
     fun setStatus(text: String) {
-        mainHandler.post { statusText?.text = text }
+        mainHandler.post {
+            statusText?.text = text.take(46)
+            statusText?.visibility = View.VISIBLE
+            mainHandler.removeCallbacks(collapseRunnable)
+            if (!isWorking && !isExpanded) {
+                mainHandler.postDelayed(collapseRunnable, 2500L)
+            }
+            updateIslandWindow()
+        }
+    }
+
+    fun speak(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        mainHandler.post {
+            val engine = tts ?: return@post
+            if (!ttsReady) return@post
+            stopListeningInternal()
+            isSpeaking = true
+            engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "sd_${System.currentTimeMillis()}")
+        }
+    }
+
+    private fun toggleExpanded() {
+        if (isExpanded) collapse() else expand()
+    }
+
+    private fun expand() {
+        isExpanded = true
+        controlsRow?.visibility = View.VISIBLE
+        miniStopBtn?.visibility = View.GONE
+        statusText?.visibility = View.VISIBLE
+        if (statusText?.text.isNullOrEmpty()) {
+            statusText?.text = if (Prefs.isHandsFree(service)) "Hands-free listening" else "Tap mic or type"
+        }
+        updateIslandWindow()
+    }
+
+    private fun collapse() {
+        isExpanded = false
+        controlsRow?.visibility = View.GONE
+        miniStopBtn?.visibility = if (isWorking) View.VISIBLE else View.GONE
+        if (!isWorking) statusText?.visibility = View.GONE
+        updateIslandWindow()
+    }
+
+    private fun updateIslandWindow() {
+        val root = islandRoot ?: return
+        val params = islandParams ?: return
+        params.flags = if (isExpanded) {
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        } else {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        }
+        runCatching { wm.updateViewLayout(root, params) }
+    }
+
+    private fun updateRingColor() {
+        val color = when {
+            isWorking -> "#38BDF8"
+            isListening || Prefs.isHandsFree(service) -> "#10B981"
+            else -> "#3B82F6"
+        }
+        islandBg?.setStroke(dp(2), Color.parseColor(color))
+    }
+
+    private fun initTts() {
+        tts = TextToSpeech(service) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true
+                applyVoiceSettings()
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) { isSpeaking = true }
+                    override fun onDone(utteranceId: String?) {
+                        isSpeaking = false
+                        if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(500L)
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        isSpeaking = false
+                        if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(800L)
+                    }
+                })
+            }
+        }
+    }
+
+    private fun applyVoiceSettings() {
+        val engine = tts ?: return
+        if (!ttsReady) return
+        engine.language = Locale.forLanguageTag(Prefs.getVoiceLang(service))
+        val chosen = Prefs.getVoiceName(service)
+        if (chosen.isNotEmpty()) {
+            engine.voices?.firstOrNull { it.name == chosen }?.let { engine.voice = it }
+        }
+        when (Prefs.getVoicePreset(service)) {
+            "Deep" -> { engine.setPitch(0.75f); engine.setSpeechRate(0.95f) }
+            "Bright" -> { engine.setPitch(1.25f); engine.setSpeechRate(1.05f) }
+            "Fast" -> { engine.setPitch(1.0f); engine.setSpeechRate(1.30f) }
+            else -> { engine.setPitch(1.0f); engine.setSpeechRate(1.0f) }
+        }
+    }
+
+    private fun scheduleHandsFreeRestart(delayMs: Long) {
+        mainHandler.removeCallbacks(restartRunnable)
+        if (Prefs.isHandsFree(service) && !isSpeaking) {
+            mainHandler.postDelayed(restartRunnable, delayMs)
+        }
+    }
+
+    private fun stopListeningInternal() {
+        mainHandler.removeCallbacks(restartRunnable)
+        isListening = false
+        runCatching { speechRecognizer?.cancel() }
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = null
+    }
+
+    private fun startListeningInternal(forceDirect: Boolean = false) {
+        if (isSpeaking) return
+        if (!forceDirect && !Prefs.isHandsFree(service)) return
+        if (!SpeechRecognizer.isRecognitionAvailable(service)) return
+
+        val am = service.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            scheduleHandsFreeRestart(3000L)
+            return
+        }
+
+        stopListeningInternal()
+        val sr = SpeechRecognizer.createSpeechRecognizer(service)
+        speechRecognizer = sr
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                isListening = true
+                updateRingColor()
+                if (forceDirect) setStatus("Listening...")
+            }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { isListening = false; updateRingColor() }
+            override fun onError(error: Int) {
+                isListening = false
+                updateRingColor()
+                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_AUDIO) 2200L else 600L
+                if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(backoff)
+            }
+            override fun onResults(results: Bundle?) {
+                isListening = false
+                updateRingColor()
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
+                if (!spoken.isNullOrEmpty()) {
+                    handleSpokenPhrase(spoken, forceDirect)
+                }
+                if (Prefs.isHandsFree(service) && !isSpeaking) {
+                    scheduleHandsFreeRestart(500L)
+                }
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.getVoiceLang(service))
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+        }
+        runCatching { sr.startListening(intent) }.onFailure {
+            if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(2000L)
+        }
+    }
+
+    private fun handleSpokenPhrase(spoken: String, forceDirect: Boolean) {
+        val now = System.currentTimeMillis()
+        val lower = spoken.lowercase()
+        if (lower == "stop" || lower == "cancel" || lower == "spacedive stop" || lower == "space dive stop") {
+            agent.stopCurrentTask("Stopped")
+            speak("Stopped")
+            return
+        }
+
+        if (forceDirect || now <= directUntilMs || agent.isBusy()) {
+            directUntilMs = 0L
+            setStatus("Heard: $spoken")
+            agent.submitUserPrompt(spoken)
+            return
+        }
+
+        val wake = Prefs.getWakeWord(service).trim().lowercase()
+        if (wake.isEmpty()) {
+            setStatus("Heard: $spoken")
+            agent.submitUserPrompt(spoken)
+            return
+        }
+
+        val aliases = listOf(wake, "space dive", "spacedive", "hey space", "hey spacedive", "స్పేస్ డైవ్")
+        for (a in aliases) {
+            if (a.isNotEmpty() && lower.contains(a)) {
+                val idx = lower.indexOf(a) + a.length
+                val cmd = spoken.substring(idx).trim(' ', ',', '.', '!', '?')
+                if (cmd.isNotEmpty()) {
+                    setStatus("Heard: $cmd")
+                    agent.submitUserPrompt(cmd)
+                } else {
+                    directUntilMs = now + 10000L
+                    setStatus("Listening...")
+                    speak("Yes?")
+                }
+                return
+            }
+        }
     }
 
     fun showHighlightCircle(xPx: Float, yPx: Float, label: String = "") {
@@ -158,50 +466,49 @@ class FloatingOverlayManager(
                     runCatching { wm.removeView(hv) }
                     highlightView = null
                 }
-            }, 1200)
+            }, 900)
         }
     }
 
     fun showSafetyDialog(reason: String, detail: String, onResult: (Boolean, String?) -> Unit) {
         mainHandler.post {
             safetyView?.let { runCatching { wm.removeView(it) } }
+            speak("Confirm: $detail")
             val box = LinearLayout(service).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(40, 36, 40, 36)
+                setPadding(dp(20), dp(18), dp(20), dp(18))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#F5111827"))
-                    cornerRadius = 36f
-                    setStroke(3, Color.parseColor("#F59E0B"))
+                    cornerRadius = dp(20).toFloat()
+                    setStroke(dp(2), Color.parseColor("#F59E0B"))
                 }
             }
             box.addView(TextView(service).apply {
-                text = "Confirm Sensitive Action"
-                textSize = 18f
+                text = "Confirm Action"
+                textSize = 16f
                 setTextColor(Color.parseColor("#FBBF24"))
             })
             box.addView(TextView(service).apply {
                 text = "$reason\n\n$detail"
                 textSize = 14f
                 setTextColor(Color.WHITE)
-                setPadding(0, 16, 0, 24)
+                setPadding(0, dp(8), 0, dp(14))
             })
             val btnRow = LinearLayout(service).apply { orientation = LinearLayout.HORIZONTAL }
-            val allow = pillButton("Allow", "#10B981") {
+            btnRow.addView(miniBtn("Allow", "#10B981") {
                 runCatching { wm.removeView(box) }
                 safetyView = null
                 onResult(true, null)
-            }
-            val cancel = pillButton("Cancel", "#DC2626") {
+            })
+            btnRow.addView(miniBtn("Cancel", "#DC2626") {
                 runCatching { wm.removeView(box) }
                 safetyView = null
                 onResult(false, null)
-            }
-            btnRow.addView(allow)
-            btnRow.addView(cancel)
+            })
             box.addView(btnRow)
 
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -213,52 +520,18 @@ class FloatingOverlayManager(
         }
     }
 
-    private fun startVoiceInput() {
-        mainHandler.post {
-            if (!SpeechRecognizer.isRecognitionAvailable(service)) {
-                setStatus("Speech recognizer unavailable — type instead")
-                return@post
-            }
-            speechRecognizer?.destroy()
-            val sr = SpeechRecognizer.createSpeechRecognizer(service)
-            speechRecognizer = sr
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) { setStatus("Listening (${Prefs.getVoiceLang(service)})...") }
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() { setStatus("Processing voice...") }
-                override fun onError(error: Int) { setStatus("Voice error ($error) — tap 🎙 to retry") }
-                override fun onResults(results: Bundle?) {
-                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
-                    if (!spoken.isNullOrEmpty()) {
-                        setStatus("Heard: $spoken")
-                        agent.submitUserPrompt(spoken)
-                    }
-                }
-                override fun onPartialResults(partialResults: Bundle?) {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.getVoiceLang(service))
-            }
-            sr.startListening(intent)
-        }
-    }
-
-    private fun pillButton(label: String, bgHex: String, onClick: () -> Unit) = TextView(service).apply {
+    private fun miniBtn(label: String, bgHex: String, onClick: () -> Unit) = TextView(service).apply {
         text = label
-        textSize = 15f
+        textSize = 12f
         setTextColor(Color.WHITE)
         gravity = Gravity.CENTER
-        setPadding(24, 14, 24, 14)
+        setPadding(dp(9), dp(5), dp(9), dp(5))
         background = GradientDrawable().apply {
             setColor(Color.parseColor(bgHex))
-            cornerRadius = 28f
+            cornerRadius = dp(16).toFloat()
         }
         val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        lp.setMargins(6, 0, 6, 0)
+        lp.setMargins(dp(3), 0, dp(3), 0)
         layoutParams = lp
         setOnClickListener { onClick() }
     }
@@ -270,26 +543,25 @@ class FloatingOverlayManager(
         private val label: String
     ) : View(ctx) {
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#3B82F6")
+            color = Color.parseColor("#38BDF8")
             style = Paint.Style.STROKE
-            strokeWidth = 8f
+            strokeWidth = 7f
         }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#443B82F6")
+            color = Color.parseColor("#3338BDF8")
             style = Paint.Style.FILL
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 36f
-            setShadowLayer(8f, 0f, 2f, Color.BLACK)
+            textSize = 32f
+            setShadowLayer(6f, 0f, 2f, Color.BLACK)
         }
-
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            canvas.drawCircle(cx, cy, 42f, fillPaint)
-            canvas.drawCircle(cx, cy, 42f, ringPaint)
+            canvas.drawCircle(cx, cy, 38f, fillPaint)
+            canvas.drawCircle(cx, cy, 38f, ringPaint)
             if (label.isNotEmpty()) {
-                canvas.drawText(label, (cx - 120f).coerceAtLeast(32f), (cy - 60f).coerceAtLeast(80f), textPaint)
+                canvas.drawText(label, (cx - 100f).coerceAtLeast(24f), (cy - 54f).coerceAtLeast(70f), textPaint)
             }
         }
     }
