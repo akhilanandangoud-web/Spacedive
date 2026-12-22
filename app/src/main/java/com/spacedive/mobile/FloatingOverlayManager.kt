@@ -44,7 +44,11 @@ class FloatingOverlayManager(
     private var isWorking = false
     private var directUntilMs = 0L
 
-    private val restartRunnable = Runnable { startListeningInternal() }
+    @Volatile
+    private var voiceGateRunning = false
+    private var voiceGateThread: Thread? = null
+
+    private val restartRunnable = Runnable { startHandsFreeCycle() }
     private val collapseRunnable = Runnable {
         if (!isExpanded && !isWorking) {
             statusText?.visibility = View.GONE
@@ -94,7 +98,7 @@ class FloatingOverlayManager(
                         speak("Hands free on")
                         scheduleHandsFreeRestart(900L)
                     } else {
-                        stopListeningInternal()
+                        stopAllListening()
                         speak("Hands free off")
                     }
                     updateRingColor()
@@ -128,9 +132,10 @@ class FloatingOverlayManager(
                 }
             }
             val micBtn = miniBtn("🎙", "#2563EB") {
-                directUntilMs = System.currentTimeMillis() + 12000L
+                directUntilMs = System.currentTimeMillis() + 10000L
                 collapse()
-                startListeningInternal(forceDirect = true)
+                stopVoiceGate()
+                startSpeechRecognizer(forceDirect = true)
             }
             val stopBtn = miniBtn("■", "#DC2626") {
                 agent.stopCurrentTask("Stopped")
@@ -190,7 +195,7 @@ class FloatingOverlayManager(
 
     fun hide() {
         mainHandler.removeCallbacksAndMessages(null)
-        stopListeningInternal()
+        stopAllListening()
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -205,10 +210,9 @@ class FloatingOverlayManager(
     fun reloadSettings() {
         mainHandler.post {
             applyVoiceSettings()
+            stopAllListening()
             if (Prefs.isHandsFree(service)) {
-                scheduleHandsFreeRestart(400L)
-            } else {
-                stopListeningInternal()
+                scheduleHandsFreeRestart(500L)
             }
             updateRingColor()
         }
@@ -247,7 +251,7 @@ class FloatingOverlayManager(
         mainHandler.post {
             val engine = tts ?: return@post
             if (!ttsReady) return@post
-            stopListeningInternal()
+            stopAllListening()
             isSpeaking = true
             engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "sd_${System.currentTimeMillis()}")
         }
@@ -263,7 +267,8 @@ class FloatingOverlayManager(
         miniStopBtn?.visibility = View.GONE
         statusText?.visibility = View.VISIBLE
         if (statusText?.text.isNullOrEmpty()) {
-            statusText?.text = if (Prefs.isHandsFree(service)) "Hands-free listening" else "Tap mic or type"
+            statusText?.text = if (Prefs.isVoiceMatchOnly(service) && Prefs.getVoicePrint(service) != null)
+                "Voice Match ON" else "Tap mic or say wake word"
         }
         updateIslandWindow()
     }
@@ -292,7 +297,8 @@ class FloatingOverlayManager(
     private fun updateRingColor() {
         val color = when {
             isWorking -> "#38BDF8"
-            isListening || Prefs.isHandsFree(service) -> "#10B981"
+            isListening -> "#10B981"
+            Prefs.isHandsFree(service) -> "#22C55E"
             else -> "#3B82F6"
         }
         islandBg?.setStroke(dp(2), Color.parseColor(color))
@@ -307,12 +313,12 @@ class FloatingOverlayManager(
                     override fun onStart(utteranceId: String?) { isSpeaking = true }
                     override fun onDone(utteranceId: String?) {
                         isSpeaking = false
-                        if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(500L)
+                        if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(600L)
                     }
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         isSpeaking = false
-                        if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(800L)
+                        if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(900L)
                     }
                 })
             }
@@ -335,6 +341,13 @@ class FloatingOverlayManager(
         }
     }
 
+    private fun isAudioBlocked(): Boolean {
+        val am = service.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) return true
+        if (Prefs.isPauseOnMedia(service) && am.isMusicActive) return true
+        return false
+    }
+
     private fun scheduleHandsFreeRestart(delayMs: Long) {
         mainHandler.removeCallbacks(restartRunnable)
         if (Prefs.isHandsFree(service) && !isSpeaking) {
@@ -342,26 +355,80 @@ class FloatingOverlayManager(
         }
     }
 
-    private fun stopListeningInternal() {
+    private fun stopAllListening() {
         mainHandler.removeCallbacks(restartRunnable)
+        stopVoiceGate()
+        stopSpeechRecognizer()
+    }
+
+    private fun stopVoiceGate() {
+        voiceGateRunning = false
+        voiceGateThread?.interrupt()
+        voiceGateThread = null
+    }
+
+    private fun stopSpeechRecognizer() {
         isListening = false
         runCatching { speechRecognizer?.cancel() }
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
     }
 
-    private fun startListeningInternal(forceDirect: Boolean = false) {
-        if (isSpeaking) return
-        if (!forceDirect && !Prefs.isHandsFree(service)) return
-        if (!SpeechRecognizer.isRecognitionAvailable(service)) return
-
-        val am = service.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) {
-            scheduleHandsFreeRestart(3000L)
+    private fun startHandsFreeCycle() {
+        if (isSpeaking || !Prefs.isHandsFree(service)) return
+        if (isAudioBlocked()) {
+            scheduleHandsFreeRestart(2000L)
             return
         }
+        val enrolled = if (Prefs.isVoiceMatchOnly(service)) Prefs.getVoicePrint(service) else null
+        if (enrolled != null && System.currentTimeMillis() > directUntilMs) {
+            startVoiceGate(enrolled)
+        } else {
+            startSpeechRecognizer(forceDirect = false)
+        }
+    }
 
-        stopListeningInternal()
+    private fun startVoiceGate(enrolled: FloatArray) {
+        stopSpeechRecognizer()
+        if (voiceGateRunning) return
+        voiceGateRunning = true
+        voiceGateThread = Thread {
+            while (voiceGateRunning && !Thread.currentThread().isInterrupted) {
+                if (isSpeaking || isWorking || isAudioBlocked()) {
+                    try { Thread.sleep(1200L) } catch (_: InterruptedException) { break }
+                    continue
+                }
+                val sample = VoicePrintMatcher.recordSample(1100)
+                if (!voiceGateRunning) break
+                if (sample != null) {
+                    val fp = VoicePrintMatcher.extractFingerprint(sample)
+                    if (fp != null) {
+                        val score = VoicePrintMatcher.similarity(enrolled, fp)
+                        if (score >= 0.78f) {
+                            voiceGateRunning = false
+                            mainHandler.post {
+                                directUntilMs = System.currentTimeMillis() + 8000L
+                                setStatus("Your voice detected...")
+                                startSpeechRecognizer(forceDirect = true)
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            voiceGateRunning = false
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun startSpeechRecognizer(forceDirect: Boolean = false) {
+        if (isSpeaking) return
+        if (!forceDirect && (!Prefs.isHandsFree(service) || isAudioBlocked())) {
+            scheduleHandsFreeRestart(2000L)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(service)) return
+
+        stopSpeechRecognizer()
         val sr = SpeechRecognizer.createSpeechRecognizer(service)
         speechRecognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
@@ -388,7 +455,7 @@ class FloatingOverlayManager(
                     handleSpokenPhrase(spoken, forceDirect)
                 }
                 if (Prefs.isHandsFree(service) && !isSpeaking) {
-                    scheduleHandsFreeRestart(500L)
+                    scheduleHandsFreeRestart(800L)
                 }
             }
             override fun onPartialResults(partialResults: Bundle?) {}
@@ -399,8 +466,8 @@ class FloatingOverlayManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.getVoiceLang(service))
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
         }
         runCatching { sr.startListening(intent) }.onFailure {
             if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(2000L)
@@ -416,35 +483,28 @@ class FloatingOverlayManager(
             return
         }
 
-        if (forceDirect || now <= directUntilMs || agent.isBusy()) {
-            directUntilMs = now + 25000L
+        if (forceDirect || now <= directUntilMs) {
+            directUntilMs = 0L
             setStatus("Heard: $spoken")
             agent.submitUserPrompt(spoken)
             return
         }
 
         val wake = Prefs.getWakeWord(service).trim().lowercase()
-        if (wake.isEmpty()) {
-            directUntilMs = now + 25000L
-            setStatus("Heard: $spoken")
-            agent.submitUserPrompt(spoken)
-            return
-        }
-
         val aliases = listOf(
             wake, "spacedive", "space dive", "space drive", "space type",
-            "space live", "space die", "space time", "hey space", "hi space",
-            "ok space", "space", "స్పేస్ డైవ్", "స్పేస్"
-        )
+            "space live", "hey space", "hi space", "ok space", "స్పేస్ డైవ్"
+        ).filter { it.length >= 4 }
+
         for (a in aliases) {
-            if (a.isNotEmpty() && lower.contains(a)) {
+            if (lower.contains(a)) {
                 val idx = lower.indexOf(a) + a.length
                 val cmd = spoken.substring(idx).trim(' ', ',', '.', '!', '?')
-                directUntilMs = now + 25000L
                 if (cmd.isNotEmpty()) {
                     setStatus("Heard: $cmd")
                     agent.submitUserPrompt(cmd)
                 } else {
+                    directUntilMs = now + 8000L
                     setStatus("Listening...")
                     speak("Yes?")
                 }

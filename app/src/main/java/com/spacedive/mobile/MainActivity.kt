@@ -20,6 +20,7 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusView: TextView
+    private lateinit var voicePrintStatus: TextView
     private lateinit var apiKeyInput: EditText
     private lateinit var wakeWordInput: EditText
     private lateinit var instructionsInput: EditText
@@ -29,6 +30,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var voiceSpinner: Spinner
     private lateinit var voicePresetSpinner: Spinner
     private lateinit var handsFreeCheck: CheckBox
+    private lateinit var pauseOnMediaCheck: CheckBox
+    private lateinit var voiceMatchCheck: CheckBox
 
     private var tts: TextToSpeech? = null
     private var voiceNames: List<String> = listOf("")
@@ -54,10 +57,10 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 8)
         })
         root.addView(TextView(this).apply {
-            text = "Dynamic Island Hands-Free Action Agent — always active on 5G & Wi-Fi."
+            text = "Dynamic Island Voice-Matched Action Agent — works on 5G & Wi-Fi."
             textSize = 14f
             setTextColor(Color.parseColor("#9CA3AF"))
-            setPadding(0, 0, 0, 28)
+            setPadding(0, 0, 0, 24)
         })
 
         statusView = TextView(this).apply {
@@ -67,7 +70,7 @@ class MainActivity : AppCompatActivity() {
             background = cardBg("#161E2E")
         }
         root.addView(statusView)
-        root.addView(spacer(20))
+        root.addView(spacer(18))
 
         root.addView(label("API Key (Gemini or OpenAI)"))
         apiKeyInput = EditText(this).apply {
@@ -120,9 +123,37 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
         }
         root.addView(handsFreeCheck)
+
+        pauseOnMediaCheck = CheckBox(this).apply {
+            text = "Ignore YouTube / Videos / Music Audio"
+            isChecked = Prefs.isPauseOnMedia(this@MainActivity)
+            setTextColor(Color.WHITE)
+            textSize = 14f
+        }
+        root.addView(pauseOnMediaCheck)
+
+        voiceMatchCheck = CheckBox(this).apply {
+            text = "Only Respond to My Voice (Voice Match)"
+            isChecked = Prefs.isVoiceMatchOnly(this@MainActivity)
+            setTextColor(Color.WHITE)
+            textSize = 14f
+        }
+        root.addView(voiceMatchCheck)
+        root.addView(spacer(8))
+
+        voicePrintStatus = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setPadding(8, 4, 8, 8)
+        }
+        root.addView(voicePrintStatus)
+
+        root.addView(actionButton("🎙 Enroll My Voice (Speak for 3 sec)", "#0F766E") {
+            enrollVoice()
+        })
         root.addView(spacer(10))
 
-        root.addView(label("Wake Word (leave blank to respond without wake word)"))
+        root.addView(label("Wake Word (strict — prevents random triggers)"))
         wakeWordInput = EditText(this).apply {
             hint = "spacedive"
             setText(Prefs.getWakeWord(this@MainActivity))
@@ -196,6 +227,35 @@ class MainActivity : AppCompatActivity() {
         tts?.shutdown()
     }
 
+    private fun enrollVoice() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "Grant Microphone permission first (Step 1)", Toast.LENGTH_LONG).show()
+            return
+        }
+        val wasHandsFree = Prefs.isHandsFree(this)
+        Prefs.setHandsFree(this, false)
+        SpaceDiveAccessibilityService.instance?.reloadVoiceSettings()
+        voicePrintStatus.text = "Recording (3 sec)... Say: 'Hey SpaceDive, open YouTube'"
+        Thread {
+            try { Thread.sleep(300L) } catch (_: Exception) {}
+            val sample = VoicePrintMatcher.recordSample(3000)
+            val fp = sample?.let { VoicePrintMatcher.extractFingerprint(it) }
+            runOnUiThread {
+                Prefs.setHandsFree(this, wasHandsFree || handsFreeCheck.isChecked)
+                if (fp != null) {
+                    Prefs.setVoicePrint(this, fp)
+                    Prefs.setVoiceMatchOnly(this, true)
+                    voiceMatchCheck.isChecked = true
+                    Toast.makeText(this, "Your voiceprint is saved!", Toast.LENGTH_LONG).show()
+                } else {
+                    voicePrintStatus.text = "Voice too quiet — tap Enroll and speak clearly for 3 sec."
+                }
+                SpaceDiveAccessibilityService.instance?.reloadVoiceSettings()
+                refreshStatus()
+            }
+        }.start()
+    }
+
     private fun loadAvailableVoices() {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -249,6 +309,8 @@ class MainActivity : AppCompatActivity() {
         if (vIdx in voiceNames.indices) Prefs.setVoiceName(this, voiceNames[vIdx])
         Prefs.setVoicePreset(this, voicePresetSpinner.selectedItem.toString())
         Prefs.setHandsFree(this, handsFreeCheck.isChecked)
+        Prefs.setPauseOnMedia(this, pauseOnMediaCheck.isChecked)
+        Prefs.setVoiceMatchOnly(this, voiceMatchCheck.isChecked)
         Prefs.setWakeWord(this, wakeWordInput.text.toString())
         Prefs.setCustomInstructions(this, instructionsInput.text.toString())
     }
@@ -264,6 +326,8 @@ class MainActivity : AppCompatActivity() {
             appendLine("• Floating Overlay: ${if (overlay) "READY" else "Tap Step 2"}")
             append("• Accessibility Control: ${if (access) "READY" else "Tap Step 3"}")
         }
+        val enrolled = Prefs.getVoicePrint(this) != null
+        voicePrintStatus.text = if (enrolled) "Voiceprint: ENROLLED (responds only to your voice)" else "Voiceprint: Not enrolled yet"
     }
 
     private fun label(text: String) = TextView(this).apply {

@@ -27,6 +27,24 @@ object Prefs {
     fun isHandsFree(ctx: Context): Boolean = sp(ctx).getBoolean("hands_free", true)
     fun setHandsFree(ctx: Context, enabled: Boolean) { sp(ctx).edit().putBoolean("hands_free", enabled).apply() }
 
+    fun isPauseOnMedia(ctx: Context): Boolean = sp(ctx).getBoolean("pause_on_media", true)
+    fun setPauseOnMedia(ctx: Context, enabled: Boolean) { sp(ctx).edit().putBoolean("pause_on_media", enabled).apply() }
+
+    fun isVoiceMatchOnly(ctx: Context): Boolean = sp(ctx).getBoolean("voice_match_only", false)
+    fun setVoiceMatchOnly(ctx: Context, enabled: Boolean) { sp(ctx).edit().putBoolean("voice_match_only", enabled).apply() }
+
+    fun getVoicePrint(ctx: Context): FloatArray? {
+        val raw = sp(ctx).getString("voice_print", "") ?: ""
+        if (raw.isBlank()) return null
+        val parts = raw.split(",").mapNotNull { it.toFloatOrNull() }
+        return if (parts.size == 14) parts.toFloatArray() else null
+    }
+
+    fun setVoicePrint(ctx: Context, vec: FloatArray?) {
+        val raw = vec?.joinToString(",") ?: ""
+        sp(ctx).edit().putString("voice_print", raw).apply()
+    }
+
     fun getWakeWord(ctx: Context): String = sp(ctx).getString("wake_word", "spacedive") ?: "spacedive"
     fun setWakeWord(ctx: Context, word: String) { sp(ctx).edit().putString("wake_word", word.trim()).apply() }
 
