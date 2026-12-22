@@ -57,7 +57,7 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     fun clearHistory() { sessionHistory.clear() }
 
     fun executeCommand(rawCmd: String, speaker: VoiceSpeaker?) {
-        val cmd = rawCmd.trim()
+        val cmd = rawCmd.trim().trimEnd('.', '!', '?', ',')
         if (cmd.isEmpty()) return
         currentTaskJob?.cancel()
         currentTaskJob = serviceScope.launch {
@@ -83,7 +83,7 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun tryFastLocalCommand(cmd: String): Boolean {
-        val lower = cmd.lowercase().trim()
+        val lower = cmd.lowercase().trim().trimEnd('.', '!', '?', ',')
         val dm = resources.displayMetrics
         val cx = dm.widthPixels / 2f
         when {
@@ -100,19 +100,36 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
                 performCursorDrag(cx, dm.heightPixels * 0.28f, cx, dm.heightPixels * 0.75f, 340L); return true
             }
         }
-        val openMatch = Regex("""^open\s+(?:the\s+)?([a-zA-Z0-9 ]+)$""").find(lower)
+        val openMatch = Regex("""^(?:please\s+)?open\s+(?:the\s+)?([a-zA-Z0-9 ]+)$""").find(lower)
         if (openMatch != null && !lower.contains(" and ")) {
-            if (launchAppByName(openMatch.groupValues[1].trim())) return true
+            val appName = openMatch.groupValues[1].trim()
+            if (tapVisibleIconByName(appName)) return true
+            if (launchAppByName(appName)) return true
         }
         val m = Regex("""(?:search|find|play)\s+(.+?)\s+(?:on|in)\s+([a-zA-Z0-9 ]+)""").find(lower)
         if (m != null) {
-            if (launchAppByName(m.groupValues[2].trim())) {
+            val appName = m.groupValues[2].trim()
+            if (tapVisibleIconByName(appName) || launchAppByName(appName)) {
                 delay(1500)
                 if (quickLocalSearch(m.groupValues[1].trim())) return true
             }
             return false
         }
         return false
+    }
+
+    private suspend fun tapVisibleIconByName(name: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val q = name.lowercase().trim()
+        val node = findNode(root) { n ->
+            val t = (n.text?.toString() ?: "").lowercase().trim()
+            val d = (n.contentDescription?.toString() ?: "").lowercase().trim()
+            t == q || d == q || (q.length >= 4 && (t.contains(q) || d.contains(q)))
+        } ?: return false
+        val r = Rect(); node.getBoundsInScreen(r)
+        if (r.width() <= 10 || r.height() <= 10) return false
+        performCursorTap(r.exactCenterX(), r.exactCenterY())
+        return true
     }
 
     private suspend fun quickLocalSearch(query: String): Boolean {
@@ -151,7 +168,10 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
             }
             shot?.recycle()
             when (step.action) {
-                "open_app" -> { if (step.app.isNotBlank()) launchAppByName(step.app); stepHistory.add("open(${step.app})"); delay(1200) }
+                "open_app" -> {
+                    if (step.app.isNotBlank()) { if (!tapVisibleIconByName(step.app)) launchAppByName(step.app) }
+                    stepHistory.add("open(${step.app})"); delay(1200)
+                }
                 "tap" -> { performCursorTap(step.x.toFloat(), step.y.toFloat()); stepHistory.add("tap(${step.x},${step.y})"); delay(850) }
                 "type" -> { performCursorTap(step.x.toFloat(), step.y.toFloat()); delay(400); typeIntoFocusedField(step.text); stepHistory.add("type(${step.text})"); delay(900) }
                 "drag" -> { performCursorDrag(step.x.toFloat(), step.y.toFloat(), step.x2.toFloat(), step.y2.toFloat(), 650L); stepHistory.add("drag"); delay(800) }

@@ -24,8 +24,10 @@ class MicForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            if (VoiceSessionController.isRunning) VoiceSessionController.stop(this)
-            stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return START_NOT_STICKY
+            VoiceSessionController.onForegroundStopped()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -35,8 +37,16 @@ class MicForegroundService : Service() {
         val notif = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else startForeground(NOTIF_ID, notif)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+        VoiceSessionController.onForegroundMicReady(applicationContext)
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        VoiceSessionController.onForegroundStopped()
+        super.onDestroy()
     }
 
     private fun buildNotification(): Notification {
@@ -54,7 +64,7 @@ class MicForegroundService : Service() {
         return builder
             .setSmallIcon(R.drawable.ic_skydive_cursor)
             .setContentTitle("SpaceDive is live")
-            .setContentText("Speak any command — cursor active")
+            .setContentText("Listening — speak any command")
             .setOngoing(true)
             .setContentIntent(openPi)
             .addAction(stopAction)

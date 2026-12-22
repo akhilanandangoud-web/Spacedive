@@ -20,7 +20,7 @@ import kotlin.math.sqrt
 class GroqVoiceEngine(
     private val context: Context,
     private val onHearing: (Boolean) -> Unit,
-    private val onError: (String) -> Unit,
+    private val onBubble: (String) -> Unit,
     private val onTranscript: (String) -> Unit
 ) {
     companion object { private const val SAMPLE_RATE = 16000 }
@@ -60,21 +60,15 @@ class GroqVoiceEngine(
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
-        if (minBuf <= 0) { onError("Mic init failed"); return }
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 3
-            )
-        } catch (_: Throwable) { null }
-        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-            try { recorder?.release() } catch (_: Throwable) {}
-            onError("Mic permission needed"); return
-        }
+        if (minBuf <= 0) { onBubble("Mic init error"); return }
+
+        var recorder = createRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION, minBuf)
+        if (recorder == null) recorder = createRecorder(MediaRecorder.AudioSource.MIC, minBuf)
+        if (recorder == null) { onBubble("Mic permission denied"); return }
 
         val readBuf = ByteArray(minBuf)
         val speechOut = ByteArrayOutputStream()
-        var noiseFloor = 220.0; var speaking = false; var silentMs = 0L; var speechStartMs = 0L
+        var noiseFloor = 160.0; var speaking = false; var silentMs = 0L; var speechStartMs = 0L; var zeroChunks = 0
 
         try {
             recorder.startRecording()
@@ -87,7 +81,13 @@ class GroqVoiceEngine(
                 if (n <= 0) { Thread.sleep(25); continue }
 
                 val rms = computeRms(readBuf, n)
-                val threshold = (noiseFloor * 2.0).coerceIn(300.0, 1300.0)
+                if (rms < 1.0) {
+                    zeroChunks++
+                    if (zeroChunks == 60) onBubble("Mic muted by HyperOS — allow Mic Always")
+                    continue
+                } else zeroChunks = 0
+
+                val threshold = (noiseFloor * 1.9).coerceIn(220.0, 1100.0)
                 val chunkMs = (n * 1000L) / (SAMPLE_RATE * 2L)
 
                 if (rms > threshold) {
@@ -98,36 +98,47 @@ class GroqVoiceEngine(
                     speechOut.write(readBuf, 0, n); silentMs = 0L
                     if (System.currentTimeMillis() - speechStartMs > 7500L) {
                         val pcm = speechOut.toByteArray()
-                        speaking = false; speechOut.reset(); onHearing(false)
-                        handleUtterance(pcm)
+                        speaking = false; speechOut.reset(); onHearing(false); handleUtterance(pcm)
                     }
                 } else {
                     if (speaking) {
                         speechOut.write(readBuf, 0, n); silentMs += chunkMs
-                        if (silentMs >= 600L) {
+                        if (silentMs >= 650L) {
                             val pcm = speechOut.toByteArray()
                             speaking = false; speechOut.reset(); onHearing(false)
-                            if (pcm.size > SAMPLE_RATE) handleUtterance(pcm)
+                            if (pcm.size > SAMPLE_RATE / 2) handleUtterance(pcm)
                         }
-                    } else {
-                        noiseFloor = noiseFloor * 0.94 + rms * 0.06
-                    }
+                    } else noiseFloor = noiseFloor * 0.93 + rms * 0.07
                 }
             }
         } catch (_: InterruptedException) {
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            onBubble("Mic error: ${t.javaClass.simpleName}")
         } finally {
             try { recorder.stop() } catch (_: Throwable) {}
             try { recorder.release() } catch (_: Throwable) {}
         }
     }
 
+    private fun createRecorder(source: Int, minBuf: Int): AudioRecord? {
+        return try {
+            val r = AudioRecord(source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 3)
+            if (r.state == AudioRecord.STATE_INITIALIZED) r else { r.release(); null }
+        } catch (_: Throwable) { null }
+    }
+
     private fun handleUtterance(pcm: ByteArray) {
         if (!VoicePrintMatcher.matches(context, pcm)) return
         val key = Prefs.getGroqKey(context)
-        if (key.isBlank()) return
-        val text = transcribeWav(pcmToWav(pcm), key)
-        if (!text.isNullOrBlank()) onTranscript(text.trim())
+        if (key.isBlank()) { onBubble("Paste Groq key in •••"); return }
+        val (text, err) = transcribeWav(pcmToWav(pcm), key)
+        if (!err.isNullOrBlank()) { onBubble(err); return }
+        if (!text.isNullOrBlank()) {
+            val clean = text.trim()
+            val low = clean.lowercase().trim('.', '!', '?', ' ')
+            if (low == "thank you" || low == "thanks for watching" || low == "you" || low.length < 2) return
+            onTranscript(clean)
+        }
     }
 
     private fun computeRms(buf: ByteArray, len: Int): Double {
@@ -155,11 +166,12 @@ class GroqVoiceEngine(
         return out
     }
 
-    private fun transcribeWav(wav: ByteArray, apiKey: String): String? {
+    private fun transcribeWav(wav: ByteArray, apiKey: String): Pair<String?, String?> {
         return try {
             val body = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("model", "whisper-large-v3-turbo")
+                .addFormDataPart("language", "en")
                 .addFormDataPart("response_format", "json")
                 .addFormDataPart("file", "speech.wav", wav.toRequestBody("audio/wav".toMediaType()))
                 .build()
@@ -168,11 +180,11 @@ class GroqVoiceEngine(
                 .addHeader("Authorization", "Bearer $apiKey")
                 .post(body).build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val raw = resp.body?.string() ?: return@use null
+                val raw = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) return@use Pair(null, "Groq STT ${resp.code}")
                 val txt = JSONObject(raw).optString("text", "").trim()
-                if (txt.length < 2) null else txt
+                Pair(if (txt.length < 2) null else txt, null)
             }
-        } catch (_: Throwable) { null }
+        } catch (t: Throwable) { Pair(null, "Net: ${t.javaClass.simpleName}") }
     }
 }

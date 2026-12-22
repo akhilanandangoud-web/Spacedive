@@ -29,19 +29,21 @@ object VoiceSessionController {
         if (isRunning) return
         val svc = SpaceDiveAccessibilityService.instance ?: return
         isRunning = true; svc.clearHistory(); stateListener?.invoke(true)
-
+        if (speaker == null) speaker = VoiceSpeaker(appCtx)
+        svc.overlay.showCursorWithBubble("Connecting…", autoHideBubbleMs = 1400L)
         val fgIntent = Intent(appCtx, MicForegroundService::class.java).apply { action = MicForegroundService.ACTION_START }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appCtx.startForegroundService(fgIntent) else appCtx.startService(fgIntent)
+    }
 
-        if (speaker == null) speaker = VoiceSpeaker(appCtx)
-
-        svc.overlay.showCursorWithBubble("Connecting…", autoHideBubbleMs = 900L)
-        mainHandler.postDelayed({
-            if (isRunning) svc.overlay.showCursorWithBubble("Let's ride!", autoHideBubbleMs = 1600L)
-        }, 700L)
-
+    fun onForegroundMicReady(appCtx: Context) {
+        if (!isRunning) return
+        val svc = SpaceDiveAccessibilityService.instance ?: return
+        if (groqEngine != null || androidRecognizer != null) return
+        svc.overlay.showCursorWithBubble("Let's ride!", autoHideBubbleMs = 1800L)
         if (Prefs.getGroqKey(appCtx).isNotBlank()) startGroqVoice(appCtx, svc) else startAndroidSpeech(appCtx, svc)
     }
+
+    fun onForegroundStopped() { groqEngine?.stop(); groqEngine = null }
 
     fun stop(context: Context) {
         val appCtx = context.applicationContext
@@ -57,8 +59,11 @@ object VoiceSessionController {
     private fun startGroqVoice(appCtx: Context, svc: SpaceDiveAccessibilityService) {
         val engine = GroqVoiceEngine(
             context = appCtx,
-            onHearing = { active -> svc.overlay.pulseHearing(active) },
-            onError = { err -> svc.overlay.showCursorWithBubble(err, autoHideBubbleMs = 3000L) },
+            onHearing = { active ->
+                svc.overlay.pulseHearing(active)
+                if (active) svc.overlay.showCursorWithBubble("🎙 …", autoHideBubbleMs = 2000L)
+            },
+            onBubble = { msg -> svc.overlay.showCursorWithBubble(msg, autoHideBubbleMs = 3500L) },
             onTranscript = { text -> handleSpokenText(appCtx, svc, text) }
         )
         groqEngine = engine
@@ -69,13 +74,16 @@ object VoiceSessionController {
         mainHandler.post {
             if (!isRunning) return@post
             if (!SpeechRecognizer.isRecognitionAvailable(appCtx)) {
-                svc.overlay.showCursorWithBubble("Add Groq key in Settings", autoHideBubbleMs = 3500L); return@post
+                svc.overlay.showCursorWithBubble("Add Groq key in •••", autoHideBubbleMs = 3500L); return@post
             }
             try { androidRecognizer?.destroy() } catch (_: Throwable) {}
             val sr = SpeechRecognizer.createSpeechRecognizer(appCtx); androidRecognizer = sr
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() { svc.overlay.pulseHearing(true) }
+                override fun onBeginningOfSpeech() {
+                    svc.overlay.pulseHearing(true)
+                    svc.overlay.showCursorWithBubble("🎙 …", autoHideBubbleMs = 2000L)
+                }
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() { svc.overlay.pulseHearing(false) }
@@ -108,9 +116,11 @@ object VoiceSessionController {
     }
 
     private fun handleSpokenText(appCtx: Context, svc: SpaceDiveAccessibilityService, text: String) {
-        val lower = text.lowercase().trim()
+        val clean = text.trim().trimEnd('.', '!', '?', ',')
+        val lower = clean.lowercase()
         if (lower == "stop spacedive" || lower == "stop space dive" || lower == "stop session") { stop(appCtx); return }
-        val cmd = if (Prefs.isDirectListen(appCtx)) extractWakeCommand(text) ?: text else extractWakeCommand(text) ?: return
+        val cmd = if (Prefs.isDirectListen(appCtx)) extractWakeCommand(clean) ?: clean else extractWakeCommand(clean) ?: return
+        svc.overlay.showCursorWithBubble("🎙 $cmd", autoHideBubbleMs = 1800L)
         svc.executeCommand(cmd, speaker)
     }
 

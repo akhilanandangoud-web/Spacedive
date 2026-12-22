@@ -9,6 +9,8 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -34,6 +36,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvGoLabel: TextView
     private lateinit var tvBottomHint: TextView
     private var speaker: VoiceSpeaker? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -104,7 +107,9 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Paste your free Groq & Gemini keys in Settings (•••)", Toast.LENGTH_LONG).show()
             openSettingsDialog(); return
         }
-        VoiceSessionController.start(this); updateGoUi(true); moveTaskToBack(true)
+        VoiceSessionController.start(this)
+        updateGoUi(true)
+        mainHandler.postDelayed({ moveTaskToBack(true) }, 450L)
     }
 
     private fun updateGoUi(running: Boolean) {
@@ -166,7 +171,7 @@ class MainActivity : AppCompatActivity() {
         box.addView(btn("1. Enable SpaceDive Control (Accessibility)", "#1E293B") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
-        box.addView(btn("2. HyperOS Battery (No Restrictions + Autostart)", "#1E293B") {
+        box.addView(btn("2. HyperOS App Info (Autostart + No Restrictions)", "#1E293B") {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply { data = Uri.fromParts("package", packageName, null) })
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
