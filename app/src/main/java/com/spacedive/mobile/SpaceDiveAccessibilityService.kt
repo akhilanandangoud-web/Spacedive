@@ -227,6 +227,47 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
         return "key($key)"
     }
 
+    suspend fun tapNodeByText(query: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return false
+        val (w, h) = getScreenSize()
+        var best: Rect? = null
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null || best != null) return
+            val label = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim().lowercase()
+            if (label.isNotEmpty() && label.contains(q) &&
+                !label.contains("voice search") && !label.contains("microphone")) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.width() > 10 && r.height() > 10) best = r
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+                if (best != null) break
+            }
+        }
+        walk(root)
+        val r = best ?: return false
+        performTap((r.centerX().toDouble() / w) * 1000.0, (r.centerY().toDouble() / h) * 1000.0)
+        return true
+    }
+
+    suspend fun quickLocalSearch(query: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val edit = findFirstEditable(root)
+        if (edit != null) {
+            performType(query, true)
+            return true
+        }
+        if (tapNodeByText("search")) {
+            delay(280L)
+            val res = performType(query, true)
+            return !res.startsWith("type_failed")
+        }
+        return false
+    }
+
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
         if (node == null) return null
         if (node.isEditable) return node

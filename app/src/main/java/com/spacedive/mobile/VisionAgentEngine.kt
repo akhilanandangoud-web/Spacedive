@@ -71,14 +71,14 @@ Critical Rules:
             val delayMs = when (Prefs.getSpeed(service)) {
                 "deliberate" -> 900L
                 "balanced" -> 350L
-                else -> 120L
+                else -> 50L
             }
 
             service.updateStatus("Starting: $goal")
 
             for (step in 1..20) {
                 if (!currentCoroutineContext().isActive) return
-                val jpeg = service.captureScreenJpeg()
+                val jpeg = service.captureScreenJpeg(420, 45)
                 if (jpeg == null) {
                     service.updateStatus("Screen capture failed")
                     return
@@ -154,6 +154,16 @@ Critical Rules:
             service.speak(res)
             return true
         }
+        val sMatch = Regex("^(?:search|search for|find)\\s+(.+)$").find(g)
+        if (sMatch != null && service.quickLocalSearch(sMatch.groupValues[1])) {
+            service.updateStatus("Searched: ${sMatch.groupValues[1]}")
+            return true
+        }
+        val tMatch = Regex("^(?:tap|click|play|select)\\s+(.+)$").find(g)
+        if (tMatch != null && service.tapNodeByText(tMatch.groupValues[1])) {
+            service.updateStatus("Tapped: ${tMatch.groupValues[1]}")
+            return true
+        }
         return false
     }
 
@@ -200,7 +210,7 @@ Critical Rules:
             val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
             val genCfg = JSONObject().apply {
                 put("temperature", 0.0)
-                put("maxOutputTokens", 200)
+                put("maxOutputTokens", 140)
                 put("responseMimeType", "application/json")
                 if (model.startsWith("gemini-2.5")) {
                     put("thinkingConfig", JSONObject().put("thinkingBudget", 0))

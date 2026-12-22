@@ -16,7 +16,7 @@ object VoicePrintMatcher {
     )
 
     @SuppressLint("MissingPermission")
-    fun recordSample(durationMs: Int = 3000): ShortArray? {
+    fun recordSample(durationMs: Int = 2500): ShortArray? {
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -46,7 +46,7 @@ object VoicePrintMatcher {
                 if (read <= 0) break
                 offset += read
             }
-            if (offset < SAMPLE_RATE / 3) null else buf.copyOf(offset)
+            if (offset < SAMPLE_RATE / 4) null else buf.copyOf(offset)
         } catch (_: Exception) {
             null
         } finally {
@@ -60,7 +60,7 @@ object VoicePrintMatcher {
     fun extractFingerprint(samples: ShortArray): FloatArray? {
         val frameSize = 400
         val hop = 200
-        if (samples.size < frameSize * 6) return null
+        if (samples.size < frameSize * 4) return null
 
         val bandSum = DoubleArray(BAND_FREQS.size)
         var f0Sum = 0.0
@@ -79,7 +79,7 @@ object VoicePrintMatcher {
             val rms = sqrt(energy / frameSize)
             val zcr = zc.toDouble() / frameSize
 
-            if (rms > 550.0 && zcr < 0.35) {
+            if (rms > 220.0 && zcr < 0.38) {
                 for (b in BAND_FREQS.indices) {
                     val power = goertzelPower(samples, start, frameSize, BAND_FREQS[b])
                     bandSum[b] += ln(1.0 + power)
@@ -94,7 +94,7 @@ object VoicePrintMatcher {
             start += hop
         }
 
-        if (voicedCount < 6) return null
+        if (voicedCount < 4) return null
 
         val out = FloatArray(14)
         var norm = 0.0
@@ -115,8 +115,8 @@ object VoicePrintMatcher {
         var dot = 0f
         for (i in 0 until 12) dot += enrolled[i] * candidate[i]
         val specSim = dot.coerceIn(0f, 1f)
-        val pitchSim = 1f - (abs(enrolled[12] - candidate[12]) / 110f).coerceIn(0f, 1f)
-        val zcrSim = 1f - (abs(enrolled[13] - candidate[13]) / 0.20f).coerceIn(0f, 1f)
+        val pitchSim = 1f - (abs(enrolled[12] - candidate[12]) / 130f).coerceIn(0f, 1f)
+        val zcrSim = 1f - (abs(enrolled[13] - candidate[13]) / 0.25f).coerceIn(0f, 1f)
         return (specSim * 0.65f) + (pitchSim * 0.25f) + (zcrSim * 0.10f)
     }
 
