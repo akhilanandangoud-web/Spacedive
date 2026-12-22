@@ -194,7 +194,7 @@ Critical Rules:
     }
 
     private fun callGemini(apiKey: String, prompt: String, b64: String): JSONObject {
-        val models = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")
+        val models = listOf("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash")
         var lastError = "No response"
         for (model in models) {
             val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
