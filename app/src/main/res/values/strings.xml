@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">SpaceDive</string>
+    <string name="accessibility_service_description">Lets SpaceDive see your screen, open any app, tap, swipe, type, and guide you by voice on mobile data or Wi-Fi—no ADB required.</string>
+</resources>
