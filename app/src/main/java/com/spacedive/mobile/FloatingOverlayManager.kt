@@ -1,686 +1,683 @@
 package com.spacedive.mobile
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
-import android.graphics.*
+import android.graphics.Color
+import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import android.view.*
-import android.widget.*
-import java.util.Locale
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.concurrent.thread
+import kotlin.math.abs
 
 class FloatingOverlayManager(
-    private val service: SpaceDiveAccessibilityService,
-    private val agent: VisionAgentEngine
+    private val context: Context,
+    private val onRunCommand: (String) -> Unit,
+    private val onStopCommand: () -> Unit
 ) {
-    private val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var islandRoot: LinearLayout? = null
-    private var islandBg: GradientDrawable? = null
-    private var islandParams: WindowManager.LayoutParams? = null
-    private var statusDot: View? = null
-    private var statusDotBg: GradientDrawable? = null
-    private var controlsRow: LinearLayout? = null
+    private var rootView: LinearLayout? = null
+    private var rootParams: WindowManager.LayoutParams? = null
+    private var collapsedWrap: FrameLayout? = null
+    private var expandedRow: LinearLayout? = null
+    private var liveCaptionPill: TextView? = null
     private var statusText: TextView? = null
-    private var miniStopBtn: TextView? = null
-    private var promptInput: EditText? = null
-    private var highlightView: HighlightOverlayView? = null
-    private var safetyView: View? = null
+    private var commandInput: EditText? = null
+    private var logoBadge: FrameLayout? = null
+    private var expandedLogoBadge: FrameLayout? = null
+    private var miniDot: View? = null
+    private var expandedDot: View? = null
 
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-    private var isSpeaking = false
-    private var isListening = false
-    private var isPausedByMedia = false
+    private var pulseAnim: ObjectAnimator? = null
     private var isExpanded = false
     private var isWorking = false
-    private var directUntilMs = 0L
-
-    @Volatile
-    private var voiceGateRunning = false
+    private var isListening = false
+    private var singleShotListen = false
+    private var speechRecognizer: SpeechRecognizer? = null
     private var voiceGateThread: Thread? = null
+    @Volatile private var voiceGateRunning = false
+    private var lastHeardPartial = ""
 
-    private val restartRunnable = Runnable { startHandsFreeCycle() }
-    private val collapseRunnable = Runnable {
-        if (!isExpanded && !isWorking && !isListening) {
-            statusText?.visibility = View.GONE
-            miniStopBtn?.visibility = View.GONE
-            updateIslandWindow()
+    private val COLOR_GREEN = Color.parseColor("#00FF9D")
+    private val COLOR_CYAN = Color.parseColor("#00D8FF")
+    private val COLOR_RED = Color.parseColor("#FF3B5C")
+    private val COLOR_BG = Color.parseColor("#F006080D")
+
+    private val hideCaptionRunnable = Runnable {
+        liveCaptionPill?.visibility = View.GONE
+    }
+
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            if (rootView != null) {
+                val handsFree = Prefs.isHandsFreeEnabled(context)
+                if (handsFree && !isWorking && !singleShotListen) {
+                    if (isMediaOrCallBlocking()) {
+                        if (isListening) stopSpeechInternal()
+                        setIndicatorState(State.PAUSED)
+                    } else if (!isListening && !voiceGateRunning) {
+                        scheduleHandsFreeRestart(150L)
+                    }
+                } else if (!handsFree && !isWorking && !singleShotListen) {
+                    setIndicatorState(State.PAUSED)
+                }
+                mainHandler.postDelayed(this, 2500L)
+            }
         }
     }
 
-    private fun dp(v: Int): Int = (v * service.resources.displayMetrics.density).toInt()
+    private enum class State { LISTENING, WORKING, PAUSED }
+
+    private fun dp(v: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics
+    ).toInt()
+
+    private fun isMediaOrCallBlocking(): Boolean {
+        val mode = audioManager.mode
+        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_RINGTONE) {
+            return true
+        }
+        return Prefs.isIgnoreMediaAudio(context) && audioManager.isMusicActive
+    }
 
     fun show() {
+        if (rootView != null) return
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        val badgeSize = dp(42)
+        val collapsed = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(badgeSize, badgeSize)
+            background = circleDrawable(COLOR_BG, COLOR_RED, dp(2))
+            elevation = dp(10).toFloat()
+        }
+        val miniLogo = ImageView(context).apply {
+            setImageResource(R.drawable.ic_launcher_foreground)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val dot = View(context).apply {
+            background = circleDrawable(COLOR_RED, Color.BLACK, dp(1))
+            layoutParams = FrameLayout.LayoutParams(dp(11), dp(11), Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(2), dp(2))
+            }
+        }
+        collapsed.addView(miniLogo)
+        collapsed.addView(dot)
+        logoBadge = collapsed
+        miniDot = dot
+        collapsedWrap = collapsed
+
+        val caption = TextView(context).apply {
+            setTextColor(Color.parseColor("#E6FFF6"))
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.START
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = pillDrawable(Color.parseColor("#EE081018"), COLOR_GREEN, dp(1), dp(14))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+        liveCaptionPill = caption
+
+        val expanded = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable(COLOR_BG, COLOR_CYAN, dp(2), dp(26))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            elevation = dp(12).toFloat()
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(328), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val expBadge = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            background = circleDrawable(Color.BLACK, COLOR_RED, dp(2))
+            setOnClickListener { setExpanded(false) }
+            setOnLongClickListener { toggleHandsFree(); true }
+        }
+        val expLogo = ImageView(context).apply {
+            setImageResource(R.drawable.ic_launcher_foreground)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val expDot = View(context).apply {
+            background = circleDrawable(COLOR_RED, Color.BLACK, dp(1))
+            layoutParams = FrameLayout.LayoutParams(dp(9), dp(9), Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(1), dp(1))
+            }
+        }
+        expBadge.addView(expLogo)
+        expBadge.addView(expDot)
+        expandedLogoBadge = expBadge
+        expandedDot = expDot
+
+        val input = EditText(context).apply {
+            hint = "Ask SpaceDive..."
+            setHintTextColor(Color.parseColor("#7A8FA6"))
+            setTextColor(Color.WHITE)
+            textSize = 13.5f
+            setBackgroundColor(Color.TRANSPARENT)
+            setSingleLine(true)
+            setPadding(dp(10), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        commandInput = input
+
+        val runBtn = actionCircle("▶", Color.parseColor("#00C875")) {
+            val cmd = input.text.toString().trim()
+            if (cmd.isNotEmpty()) {
+                input.setText("")
+                setExpanded(false)
+                onRunCommand(cmd)
+            }
+        }
+        val mBtn = actionCircle("🎙", Color.parseColor("#0095FF")) {
+            startSingleShotListening()
+        }
+        val stopBtn = actionCircle("■", Color.parseColor("#E53935")) {
+            onStopCommand()
+            setWorking(false)
+            showLiveCaption("Stopped", COLOR_RED, 1600L)
+        }
+
+        topRow.addView(expBadge)
+        topRow.addView(input)
+        topRow.addView(runBtn)
+        topRow.addView(mBtn)
+        topRow.addView(stopBtn)
+
+        val st = TextView(context).apply {
+            text = "SpaceDive v3.0 Ready"
+            setTextColor(Color.parseColor("#A5C4D4"))
+            textSize = 11.5f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), dp(4), dp(8), dp(0))
+        }
+        statusText = st
+
+        expanded.addView(topRow)
+        expanded.addView(st)
+        expandedRow = expanded
+
+        container.addView(collapsed)
+        container.addView(expanded)
+        container.addView(caption)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = dp(8)
+        }
+
+        attachDragAndTap(collapsed, params)
+        rootView = container
+        rootParams = params
+        wm.addView(container, params)
+
+        startPulseAnimation()
+        if (Prefs.isHandsFreeEnabled(context)) {
+            scheduleHandsFreeRestart(300L)
+        } else {
+            setIndicatorState(State.PAUSED)
+        }
+        mainHandler.postDelayed(watchdogRunnable, 2500L)
+    }
+
+    private fun actionCircle(label: String, bg: Int, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            background = circleDrawable(bg, Color.TRANSPARENT, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { leftMargin = dp(5) }
+            setOnClickListener { onClick() }
+        }
+
+    private fun circleDrawable(fill: Int, stroke: Int, strokePx: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fill)
+            if (strokePx > 0) setStroke(strokePx, stroke)
+        }
+
+    private fun pillDrawable(fill: Int, stroke: Int, strokePx: Int, radiusPx: Int): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx.toFloat()
+            setColor(fill)
+            if (strokePx > 0) setStroke(strokePx, stroke)
+        }
+
+    private fun startPulseAnimation() {
+        pulseAnim?.cancel()
+        val dot = miniDot ?: return
+        pulseAnim = ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.35f, 1f).apply {
+            duration = 1100L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = AccelerateDecelerateInterpolator()
+            start()
+        }
+    }
+
+    private fun setIndicatorState(state: State) {
+        val color = when (state) {
+            State.LISTENING -> COLOR_GREEN
+            State.WORKING -> COLOR_CYAN
+            State.PAUSED -> COLOR_RED
+        }
         mainHandler.post {
-            if (islandRoot != null) {
-                reloadSettings()
-                return@post
+            logoBadge?.background = circleDrawable(COLOR_BG, color, dp(2))
+            expandedLogoBadge?.background = circleDrawable(Color.BLACK, color, dp(2))
+            expandedRow?.background = pillDrawable(COLOR_BG, color, dp(2), dp(26))
+            miniDot?.background = circleDrawable(color, Color.BLACK, dp(1))
+            expandedDot?.background = circleDrawable(color, Color.BLACK, dp(1))
+            pulseAnim?.duration = when (state) {
+                State.WORKING -> 500L
+                State.LISTENING -> 1100L
+                State.PAUSED -> 2200L
             }
-            initTts()
+        }
+    }
 
-            val bg = GradientDrawable().apply {
-                setColor(Color.parseColor("#F5000000"))
-                cornerRadius = dp(24).toFloat()
-                setStroke(dp(2), Color.parseColor("#EF4444"))
-            }
-            islandBg = bg
-
-            val root = LinearLayout(service).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                background = bg
-                setPadding(dp(4), dp(4), dp(4), dp(4))
-            }
-
-            val topRow = LinearLayout(service).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            val logoFrame = FrameLayout(service).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
-            }
-            val logoView = ImageView(service).apply {
-                setImageResource(R.mipmap.ic_launcher_round)
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                layoutParams = FrameLayout.LayoutParams(dp(34), dp(34))
-                setOnClickListener { toggleExpanded() }
-                setOnLongClickListener {
-                    val next = !Prefs.isHandsFree(service)
-                    Prefs.setHandsFree(service, next)
-                    if (next) {
-                        setStatus("Listening ON")
-                        scheduleHandsFreeRestart(300L)
-                    } else {
-                        stopAllListening()
-                        setStatus("Listening OFF")
-                    }
-                    updateLight()
+    private fun attachDragAndTap(target: View, params: WindowManager.LayoutParams) {
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        var longPressed = false
+        val lpRunnable = Runnable {
+            longPressed = true
+            toggleHandsFree()
+        }
+        target.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX; downY = ev.rawY
+                    startX = params.x; startY = params.y
+                    moved = false; longPressed = false
+                    mainHandler.postDelayed(lpRunnable, 550L)
                     true
                 }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (ev.rawX - downX).toInt()
+                    val dy = (ev.rawY - downY).toInt()
+                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                        moved = true
+                        mainHandler.removeCallbacks(lpRunnable)
+                        params.x = startX + dx
+                        params.y = (startY + dy).coerceAtLeast(0)
+                        try { wm.updateViewLayout(rootView, params) } catch (_: Throwable) {}
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(lpRunnable)
+                    if (!moved && !longPressed) setExpanded(!isExpanded)
+                    true
+                }
+                else -> false
             }
-            val dotBg = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#EF4444"))
-                setStroke(dp(1), Color.BLACK)
-            }
-            statusDotBg = dotBg
-            statusDot = View(service).apply {
-                background = dotBg
-                layoutParams = FrameLayout.LayoutParams(dp(9), dp(9), Gravity.BOTTOM or Gravity.END)
-            }
-            logoFrame.addView(logoView)
-            logoFrame.addView(statusDot)
+        }
+    }
 
-            controlsRow = LinearLayout(service).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                visibility = View.GONE
+    fun setExpanded(expand: Boolean) {
+        isExpanded = expand
+        mainHandler.post {
+            collapsedWrap?.visibility = if (expand) View.GONE else View.VISIBLE
+            expandedRow?.visibility = if (expand) View.VISIBLE else View.GONE
+            val p = rootParams ?: return@post
+            p.flags = if (expand) {
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            } else {
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
             }
+            try { wm.updateViewLayout(rootView, p) } catch (_: Throwable) {}
+        }
+    }
 
-            promptInput = EditText(service).apply {
-                hint = "Ask SpaceDive..."
-                textSize = 13f
-                setTextColor(Color.WHITE)
-                setHintTextColor(Color.parseColor("#9CA3AF"))
-                setBackgroundColor(Color.TRANSPARENT)
-                setSingleLine(true)
-                setPadding(dp(8), dp(2), dp(6), dp(2))
-                layoutParams = LinearLayout.LayoutParams(dp(145), LinearLayout.LayoutParams.WRAP_CONTENT)
+    private fun toggleHandsFree() {
+        val next = !Prefs.isHandsFreeEnabled(context)
+        Prefs.setHandsFreeEnabled(context, next)
+        if (next) {
+            showLiveCaption("Hands-Free ON", COLOR_GREEN, 1600L)
+            scheduleHandsFreeRestart(200L)
+        } else {
+            stopVoiceGate()
+            stopSpeechInternal()
+            setIndicatorState(State.PAUSED)
+            showLiveCaption("Hands-Free OFF", COLOR_RED, 1600L)
+        }
+    }
+
+    fun refreshHandsFreeState() {
+        if (Prefs.isHandsFreeEnabled(context) && !isWorking) {
+            scheduleHandsFreeRestart(200L)
+        } else if (!Prefs.isHandsFreeEnabled(context)) {
+            stopVoiceGate()
+            stopSpeechInternal()
+            setIndicatorState(State.PAUSED)
+        }
+    }
+
+    fun setWorking(working: Boolean) {
+        isWorking = working
+        if (working) {
+            stopVoiceGate()
+            stopSpeechInternal()
+            setIndicatorState(State.WORKING)
+        } else {
+            if (Prefs.isHandsFreeEnabled(context)) {
+                scheduleHandsFreeRestart(350L)
+            } else {
+                setIndicatorState(State.PAUSED)
             }
+        }
+    }
 
-            val goBtn = miniBtn("▶", "#10B981") {
-                val cmd = promptInput?.text?.toString()?.trim().orEmpty()
-                if (cmd.isNotEmpty()) {
-                    promptInput?.setText("")
-                    collapse()
-                    agent.submitUserPrompt(cmd)
+    fun updateStatus(text: String) {
+        mainHandler.post {
+            statusText?.text = text
+            if (!isExpanded && text.isNotBlank()) {
+                val col = when {
+                    text.startsWith("Error", true) || text.contains("timeout", true) -> COLOR_RED
+                    isWorking -> COLOR_CYAN
+                    else -> COLOR_GREEN
+                }
+                showLiveCaption(text, col, 2400L)
+            }
+        }
+    }
+
+    private fun showLiveCaption(text: String, borderColor: Int, hideAfterMs: Long) {
+        mainHandler.post {
+            val pill = liveCaptionPill ?: return@post
+            pill.text = text
+            pill.background = pillDrawable(Color.parseColor("#EE081018"), borderColor, dp(1), dp(14))
+            pill.visibility = View.VISIBLE
+            mainHandler.removeCallbacks(hideCaptionRunnable)
+            if (hideAfterMs > 0) mainHandler.postDelayed(hideCaptionRunnable, hideAfterMs)
+        }
+    }
+
+    fun setBarHiddenForCapture(hidden: Boolean) {
+        mainHandler.post { rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE }
+    }
+
+    fun startSingleShotListening() {
+        singleShotListen = true
+        stopVoiceGate()
+        stopSpeechInternal()
+        mainHandler.post { beginRecognizer(singleShot = true) }
+    }
+
+    private fun scheduleHandsFreeRestart(delayMs: Long) {
+        mainHandler.postDelayed({
+            if (rootView == null || isWorking || singleShotListen) return@postDelayed
+            if (!Prefs.isHandsFreeEnabled(context) || isMediaOrCallBlocking()) {
+                setIndicatorState(State.PAUSED)
+                return@postDelayed
+            }
+            if (Prefs.isVoiceMatchEnabled(context) && VoicePrintMatcher.hasEnrollment(context)) {
+                startVoiceGate()
+            } else {
+                beginRecognizer(singleShot = false)
+            }
+        }, delayMs)
+    }
+
+    private fun startVoiceGate() {
+        if (voiceGateRunning || isListening || isWorking) return
+        voiceGateRunning = true
+        setIndicatorState(State.LISTENING)
+        voiceGateThread = thread(start = true, name = "SpaceDiveVoiceGate") {
+            while (voiceGateRunning && !isWorking && Prefs.isHandsFreeEnabled(context)) {
+                if (isMediaOrCallBlocking()) {
+                    setIndicatorState(State.PAUSED)
+                    try { Thread.sleep(600L) } catch (_: Throwable) { break }
+                    continue
+                }
+                setIndicatorState(State.LISTENING)
+                val sample = VoicePrintMatcher.captureVector(800)
+                if (sample == null) {
+                    try { Thread.sleep(300L) } catch (_: Throwable) { break }
+                    continue
+                }
+                val (vec, rms) = sample
+                if (rms > 180.0 && VoicePrintMatcher.similarityWithEnrolled(context, vec) >= 0.58f) {
+                    voiceGateRunning = false
+                    mainHandler.post { beginRecognizer(singleShot = false) }
+                    return@thread
                 }
             }
-            val micBtn = miniBtn("🎙", "#2563EB") {
-                directUntilMs = System.currentTimeMillis() + 10000L
-                collapse()
-                stopVoiceGate()
-                startSpeechRecognizer(forceDirect = true)
+            voiceGateRunning = false
+        }
+    }
+
+    private fun stopVoiceGate() {
+        voiceGateRunning = false
+        try { voiceGateThread?.interrupt() } catch (_: Throwable) {}
+        voiceGateThread = null
+    }
+
+    private fun stopSpeechInternal() {
+        isListening = false
+        mainHandler.post {
+            try {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
+            } catch (_: Throwable) {}
+            speechRecognizer = null
+        }
+    }
+
+    private fun beginRecognizer(singleShot: Boolean) {
+        if (rootView == null || isWorking) return
+        if (!singleShot && isMediaOrCallBlocking()) {
+            setIndicatorState(State.PAUSED)
+            return
+        }
+        try { speechRecognizer?.destroy() } catch (_: Throwable) {}
+
+        val sr = SpeechRecognizer.createSpeechRecognizer(context)
+        speechRecognizer = sr
+        isListening = true
+        lastHeardPartial = ""
+        setIndicatorState(State.LISTENING)
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.getVoiceLang(context))
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+        }
+
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                setIndicatorState(State.LISTENING)
+                if (singleShot) showLiveCaption("Listening...", COLOR_GREEN, 0L)
             }
-            val stopBtn = miniBtn("■", "#DC2626") {
-                agent.stopCurrentTask("Stopped")
-                collapse()
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.trim() ?: return
+                if (partial.isNotEmpty()) {
+                    lastHeardPartial = partial
+                    showLiveCaption("🎙 $partial", COLOR_GREEN, 2500L)
+                    if (isExpanded) commandInput?.setText(partial)
+                }
             }
 
-            controlsRow?.addView(promptInput)
-            controlsRow?.addView(goBtn)
-            controlsRow?.addView(micBtn)
-            controlsRow?.addView(stopBtn)
-
-            miniStopBtn = miniBtn("■", "#DC2626") {
-                agent.stopCurrentTask("Stopped")
-            }.apply { visibility = View.GONE }
-
-            topRow.addView(logoFrame)
-            topRow.addView(controlsRow)
-            topRow.addView(miniStopBtn)
-
-            statusText = TextView(service).apply {
-                textSize = 11f
-                setTextColor(Color.parseColor("#E5E7EB"))
-                setPadding(dp(8), dp(2), dp(8), dp(2))
-                maxLines = 1
-                visibility = View.GONE
+            override fun onResults(results: Bundle?) {
+                isListening = false
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.trim().orEmpty().ifBlank { lastHeardPartial }
+                val wasSingle = singleShot
+                singleShotListen = false
+                handleRecognizedText(spoken, wasSingle)
             }
 
-            root.addView(topRow)
-            root.addView(statusText)
+            override fun onError(error: Int) {
+                isListening = false
+                val wasSingle = singleShot
+                singleShotListen = false
+                if (lastHeardPartial.length >= 3 && (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)) {
+                    handleRecognizedText(lastHeardPartial, wasSingle)
+                    return
+                }
+                if (Prefs.isHandsFreeEnabled(context) && !isWorking) {
+                    scheduleHandsFreeRestart(500L)
+                } else {
+                    setIndicatorState(State.PAUSED)
+                }
+            }
 
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        try {
+            sr.startListening(intent)
+        } catch (_: Throwable) {
+            isListening = false
+            setIndicatorState(State.PAUSED)
+        }
+    }
+
+    private fun handleRecognizedText(raw: String, singleShot: Boolean) {
+        val text = raw.trim()
+        if (text.isBlank()) {
+            if (Prefs.isHandsFreeEnabled(context) && !isWorking) scheduleHandsFreeRestart(350L)
+            return
+        }
+        if (singleShot) {
+            showLiveCaption("⚡ $text", COLOR_CYAN, 2000L)
+            setExpanded(false)
+            onRunCommand(text)
+            return
+        }
+        val cmd = extractWakeCommand(text)
+        if (cmd != null) {
+            if (cmd.isBlank()) {
+                showLiveCaption("Yes? Speak command...", COLOR_GREEN, 2000L)
+                startSingleShotListening()
+            } else {
+                showLiveCaption("⚡ $cmd", COLOR_CYAN, 2000L)
+                onRunCommand(cmd)
+            }
+        } else if (Prefs.isHandsFreeEnabled(context) && !isWorking) {
+            scheduleHandsFreeRestart(250L)
+        }
+    }
+
+    private fun extractWakeCommand(spoken: String): String? {
+        val lower = spoken.lowercase().trim()
+        val custom = Prefs.getWakeWord(context).lowercase().trim()
+        val aliases = listOfNotNull(
+            custom.ifBlank { null },
+            "spacedive", "space dive", "hey spacedive", "hey space dive",
+            "ok spacedive", "okay spacedive", "skydive", "sky dive",
+            "space drive", "space time", "space die", "spice dive"
+        )
+        for (alias in aliases) {
+            val idx = lower.indexOf(alias)
+            if (idx >= 0) {
+                return spoken.substring(idx + alias.length)
+                    .trimStart(' ', ',', '.', ':', '-', '?', '!')
+                    .trim()
+            }
+        }
+        if (Prefs.isVoiceMatchEnabled(context) && VoicePrintMatcher.hasEnrollment(context)) {
+            val directStarts = listOf("open ", "search ", "play ", "scroll ", "tap ", "click ", "go back", "go home", "stop")
+            if (directStarts.any { lower.startsWith(it) }) return spoken
+        }
+        return null
+    }
+
+    fun showTapHighlight(xPx: Float, yPx: Float, label: String = "") {
+        mainHandler.post {
+            val ringSize = dp(44)
+            val v = View(context).apply {
+                background = circleDrawable(Color.parseColor("#3300D8FF"), COLOR_CYAN, dp(3))
+            }
+            val p = WindowManager.LayoutParams(
+                ringSize, ringSize,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = dp(6)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
+                gravity = Gravity.TOP or Gravity.START
+                x = (xPx - ringSize / 2f).toInt().coerceAtLeast(0)
+                y = (yPx - ringSize / 2f).toInt().coerceAtLeast(0)
             }
-
-            islandParams = params
-            islandRoot = root
-            wm.addView(root, params)
-            updateLight()
-
-            if (Prefs.isHandsFree(service)) {
-                scheduleHandsFreeRestart(400L)
-            }
+            try {
+                wm.addView(v, p)
+                mainHandler.postDelayed({ try { wm.removeView(v) } catch (_: Throwable) {} }, 420L)
+            } catch (_: Throwable) {}
         }
     }
 
     fun hide() {
         mainHandler.removeCallbacksAndMessages(null)
-        stopAllListening()
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
-        islandRoot?.let { runCatching { wm.removeView(it) } }
-        islandRoot = null
-        highlightView?.let { runCatching { wm.removeView(it) } }
-        highlightView = null
-        safetyView?.let { runCatching { wm.removeView(it) } }
-        safetyView = null
-    }
-
-    fun reloadSettings() {
-        mainHandler.post {
-            applyVoiceSettings()
-            stopAllListening()
-            if (Prefs.isHandsFree(service)) {
-                scheduleHandsFreeRestart(300L)
-            }
-            updateLight()
-        }
-    }
-
-    fun setWorking(active: Boolean) {
-        mainHandler.post {
-            isWorking = active
-            if (active) {
-                mainHandler.removeCallbacks(collapseRunnable)
-                miniStopBtn?.visibility = if (isExpanded) View.GONE else View.VISIBLE
-            } else {
-                miniStopBtn?.visibility = View.GONE
-                mainHandler.postDelayed(collapseRunnable, 1800L)
-            }
-            updateLight()
-            updateIslandWindow()
-        }
-    }
-
-    fun setStatus(text: String) {
-        mainHandler.post {
-            statusText?.text = text.take(44)
-            statusText?.visibility = View.VISIBLE
-            mainHandler.removeCallbacks(collapseRunnable)
-            if (!isWorking && !isExpanded) {
-                mainHandler.postDelayed(collapseRunnable, 2000L)
-            }
-            updateIslandWindow()
-        }
-    }
-
-    fun speak(text: String) {
-        val clean = text.trim()
-        if (clean.isEmpty()) return
-        mainHandler.post {
-            val engine = tts ?: return@post
-            if (!ttsReady) return@post
-            stopAllListening()
-            isSpeaking = true
-            updateLight()
-            engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "sd_${System.currentTimeMillis()}")
-        }
-    }
-
-    private fun toggleExpanded() {
-        if (isExpanded) collapse() else expand()
-    }
-
-    private fun expand() {
-        isExpanded = true
-        controlsRow?.visibility = View.VISIBLE
-        miniStopBtn?.visibility = View.GONE
-        statusText?.visibility = View.VISIBLE
-        if (statusText?.text.isNullOrEmpty()) {
-            statusText?.text = when {
-                isPausedByMedia -> "Red: Paused (video playing)"
-                isListening || voiceGateRunning -> "Green: Listening..."
-                else -> "Red: Mic off (long-press logo)"
-            }
-        }
-        updateIslandWindow()
-    }
-
-    private fun collapse() {
-        isExpanded = false
-        controlsRow?.visibility = View.GONE
-        miniStopBtn?.visibility = if (isWorking) View.VISIBLE else View.GONE
-        if (!isWorking) statusText?.visibility = View.GONE
-        updateIslandWindow()
-    }
-
-    private fun updateIslandWindow() {
-        val root = islandRoot ?: return
-        val params = islandParams ?: return
-        params.flags = if (isExpanded) {
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        } else {
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        }
-        runCatching { wm.updateViewLayout(root, params) }
-    }
-
-    private fun updateLight() {
-        val hex = when {
-            isWorking -> "#38BDF8"
-            isListening || voiceGateRunning -> "#22C55E"
-            else -> "#EF4444"
-        }
-        val c = Color.parseColor(hex)
-        islandBg?.setStroke(dp(2), c)
-        statusDotBg?.setColor(c)
-    }
-
-    private fun initTts() {
-        tts = TextToSpeech(service) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                ttsReady = true
-                applyVoiceSettings()
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) { isSpeaking = true; mainHandler.post { updateLight() } }
-                    override fun onDone(utteranceId: String?) {
-                        isSpeaking = false
-                        mainHandler.post {
-                            updateLight()
-                            if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(300L)
-                        }
-                    }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        isSpeaking = false
-                        mainHandler.post {
-                            updateLight()
-                            if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(500L)
-                        }
-                    }
-                })
-            }
-        }
-    }
-
-    private fun applyVoiceSettings() {
-        val engine = tts ?: return
-        if (!ttsReady) return
-        engine.language = Locale.forLanguageTag(Prefs.getVoiceLang(service))
-        val chosen = Prefs.getVoiceName(service)
-        if (chosen.isNotEmpty()) {
-            engine.voices?.firstOrNull { it.name == chosen }?.let { engine.voice = it }
-        }
-        when (Prefs.getVoicePreset(service)) {
-            "Deep" -> { engine.setPitch(0.75f); engine.setSpeechRate(1.05f) }
-            "Bright" -> { engine.setPitch(1.25f); engine.setSpeechRate(1.10f) }
-            "Fast" -> { engine.setPitch(1.0f); engine.setSpeechRate(1.35f) }
-            else -> { engine.setPitch(1.0f); engine.setSpeechRate(1.10f) }
-        }
-    }
-
-    private fun isAudioBlocked(): Boolean {
-        val am = service.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) return true
-        if (Prefs.isPauseOnMedia(service) && am.isMusicActive) return true
-        return false
-    }
-
-    private fun scheduleHandsFreeRestart(delayMs: Long) {
-        mainHandler.removeCallbacks(restartRunnable)
-        if (Prefs.isHandsFree(service) && !isSpeaking) {
-            mainHandler.postDelayed(restartRunnable, delayMs)
-        }
-    }
-
-    private fun stopAllListening() {
-        mainHandler.removeCallbacks(restartRunnable)
         stopVoiceGate()
-        stopSpeechRecognizer()
-        updateLight()
-    }
-
-    private fun stopVoiceGate() {
-        voiceGateRunning = false
-        voiceGateThread?.interrupt()
-        voiceGateThread = null
-    }
-
-    private fun stopSpeechRecognizer() {
-        isListening = false
-        runCatching { speechRecognizer?.cancel() }
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
-    }
-
-    private fun startHandsFreeCycle() {
-        if (isSpeaking || !Prefs.isHandsFree(service)) {
-            updateLight()
-            return
-        }
-        if (isAudioBlocked()) {
-            isPausedByMedia = true
-            stopVoiceGate()
-            stopSpeechRecognizer()
-            updateLight()
-            scheduleHandsFreeRestart(1500L)
-            return
-        }
-        isPausedByMedia = false
-        val enrolled = if (Prefs.isVoiceMatchOnly(service)) Prefs.getVoicePrint(service) else null
-        if (enrolled != null && System.currentTimeMillis() > directUntilMs) {
-            startVoiceGate(enrolled)
-        } else {
-            startSpeechRecognizer(forceDirect = false)
-        }
-    }
-
-    private fun startVoiceGate(enrolled: FloatArray) {
-        stopSpeechRecognizer()
-        if (voiceGateRunning) return
-        voiceGateRunning = true
-        updateLight()
-        voiceGateThread = Thread {
-            while (voiceGateRunning && !Thread.currentThread().isInterrupted) {
-                if (isSpeaking || isWorking || isAudioBlocked()) {
-                    isPausedByMedia = isAudioBlocked()
-                    mainHandler.post { updateLight() }
-                    try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
-                    continue
-                }
-                isPausedByMedia = false
-                val sample = VoicePrintMatcher.recordSample(650)
-                if (!voiceGateRunning) break
-                if (sample != null) {
-                    val fp = VoicePrintMatcher.extractFingerprint(sample)
-                    if (fp != null) {
-                        val score = VoicePrintMatcher.similarity(enrolled, fp)
-                        if (score >= 0.62f) {
-                            voiceGateRunning = false
-                            mainHandler.post {
-                                directUntilMs = System.currentTimeMillis() + 10000L
-                                setStatus("🎙 Listening...")
-                                startSpeechRecognizer(forceDirect = true)
-                            }
-                            break
-                        }
-                    }
-                }
-            }
-            voiceGateRunning = false
-            mainHandler.post { updateLight() }
-        }.apply { isDaemon = true; start() }
-    }
-
-    private fun startSpeechRecognizer(forceDirect: Boolean = false) {
-        if (isSpeaking) return
-        if (!forceDirect && (!Prefs.isHandsFree(service) || isAudioBlocked())) {
-            isPausedByMedia = isAudioBlocked()
-            updateLight()
-            scheduleHandsFreeRestart(1500L)
-            return
-        }
-        if (!SpeechRecognizer.isRecognitionAvailable(service)) return
-
-        stopSpeechRecognizer()
-        val sr = SpeechRecognizer.createSpeechRecognizer(service)
-        speechRecognizer = sr
-        sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
-                isListening = true
-                updateLight()
-                if (forceDirect) setStatus("🎙 Listening...")
-            }
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() { isListening = false; updateLight() }
-            override fun onError(error: Int) {
-                isListening = false
-                updateLight()
-                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_AUDIO) 1800L else 600L
-                if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(backoff)
-            }
-            override fun onPartialResults(partialResults: Bundle?) {
-                val live = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
-                if (!live.isNullOrEmpty()) {
-                    setStatus("🎙 $live")
-                }
-            }
-            override fun onResults(results: Bundle?) {
-                isListening = false
-                updateLight()
-                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
-                if (!spoken.isNullOrEmpty()) {
-                    handleSpokenPhrase(spoken, forceDirect)
-                }
-                if (Prefs.isHandsFree(service) && !isSpeaking) {
-                    scheduleHandsFreeRestart(350L)
-                }
-            }
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.getVoiceLang(service))
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
-        }
-        runCatching { sr.startListening(intent) }.onFailure {
-            isListening = false
-            updateLight()
-            if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(1500L)
-        }
-    }
-
-    private fun handleSpokenPhrase(spoken: String, forceDirect: Boolean) {
-        val now = System.currentTimeMillis()
-        val lower = spoken.lowercase()
-        if (lower == "stop" || lower == "cancel" || lower == "spacedive stop" || lower == "space dive stop") {
-            agent.stopCurrentTask("Stopped")
-            speak("Stopped")
-            return
-        }
-
-        if (forceDirect || now <= directUntilMs) {
-            directUntilMs = 0L
-            setStatus("⚡ $spoken")
-            agent.submitUserPrompt(spoken)
-            return
-        }
-
-        val wake = Prefs.getWakeWord(service).trim().lowercase()
-        val aliases = listOf(
-            wake, "spacedive", "space dive", "space drive", "space type",
-            "space live", "hey space", "hi space", "ok space", "స్పేస్ డైవ్"
-        ).filter { it.length >= 4 }
-
-        for (a in aliases) {
-            if (lower.contains(a)) {
-                val idx = lower.indexOf(a) + a.length
-                val cmd = spoken.substring(idx).trim(' ', ',', '.', '!', '?')
-                if (cmd.isNotEmpty()) {
-                    setStatus("⚡ $cmd")
-                    agent.submitUserPrompt(cmd)
-                } else {
-                    directUntilMs = now + 10000L
-                    setStatus("🎙 Yes?")
-                    speak("Yes?")
-                }
-                return
-            }
-        }
-    }
-
-    fun showHighlightCircle(xPx: Float, yPx: Float, label: String = "") {
-        mainHandler.post {
-            highlightView?.let { runCatching { wm.removeView(it) } }
-            val hv = HighlightOverlayView(service, xPx, yPx, label)
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-                PixelFormat.TRANSLUCENT
-            )
-            wm.addView(hv, params)
-            highlightView = hv
-            mainHandler.postDelayed({
-                if (highlightView == hv) {
-                    runCatching { wm.removeView(hv) }
-                    highlightView = null
-                }
-            }, 650)
-        }
-    }
-
-    fun showSafetyDialog(reason: String, detail: String, onResult: (Boolean, String?) -> Unit) {
-        mainHandler.post {
-            safetyView?.let { runCatching { wm.removeView(it) } }
-            speak("Confirm: $detail")
-            val box = LinearLayout(service).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(20), dp(18), dp(20), dp(18))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#F5111827"))
-                    cornerRadius = dp(20).toFloat()
-                    setStroke(dp(2), Color.parseColor("#F59E0B"))
-                }
-            }
-            box.addView(TextView(service).apply {
-                text = "Confirm Action"
-                textSize = 16f
-                setTextColor(Color.parseColor("#FBBF24"))
-            })
-            box.addView(TextView(service).apply {
-                text = "$reason\n\n$detail"
-                textSize = 14f
-                setTextColor(Color.WHITE)
-                setPadding(0, dp(8), 0, dp(14))
-            })
-            val btnRow = LinearLayout(service).apply { orientation = LinearLayout.HORIZONTAL }
-            btnRow.addView(miniBtn("Allow", "#10B981") {
-                runCatching { wm.removeView(box) }
-                safetyView = null
-                onResult(true, null)
-            })
-            btnRow.addView(miniBtn("Cancel", "#DC2626") {
-                runCatching { wm.removeView(box) }
-                safetyView = null
-                onResult(false, null)
-            })
-            box.addView(btnRow)
-
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                PixelFormat.TRANSLUCENT
-            ).apply { gravity = Gravity.CENTER }
-
-            wm.addView(box, params)
-            safetyView = box
-        }
-    }
-
-    private fun miniBtn(label: String, bgHex: String, onClick: () -> Unit) = TextView(service).apply {
-        text = label
-        textSize = 12f
-        setTextColor(Color.WHITE)
-        gravity = Gravity.CENTER
-        setPadding(dp(9), dp(5), dp(9), dp(5))
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor(bgHex))
-            cornerRadius = dp(16).toFloat()
-        }
-        val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        lp.setMargins(dp(3), 0, dp(3), 0)
-        layoutParams = lp
-        setOnClickListener { onClick() }
-    }
-
-    private class HighlightOverlayView(
-        ctx: Context,
-        private val cx: Float,
-        private val cy: Float,
-        private val label: String
-    ) : View(ctx) {
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#38BDF8")
-            style = Paint.Style.STROKE
-            strokeWidth = 7f
-        }
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#3338BDF8")
-            style = Paint.Style.FILL
-        }
-        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 32f
-            setShadowLayer(6f, 0f, 2f, Color.BLACK)
-        }
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            canvas.drawCircle(cx, cy, 38f, fillPaint)
-            canvas.drawCircle(cx, cy, 38f, ringPaint)
-            if (label.isNotEmpty()) {
-                canvas.drawText(label, (cx - 100f).coerceAtLeast(24f), (cy - 54f).coerceAtLeast(70f), textPaint)
-            }
-        }
+        stopSpeechInternal()
+        pulseAnim?.cancel()
+        rootView?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
+        rootView = null
     }
 }

@@ -9,295 +9,261 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import android.text.InputType
 import android.view.Gravity
-import android.widget.*
-import androidx.activity.result.contract.ActivityResultContracts
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var statusView: TextView
-    private lateinit var voicePrintStatus: TextView
     private lateinit var apiKeyInput: EditText
-    private lateinit var wakeWordInput: EditText
-    private lateinit var instructionsInput: EditText
     private lateinit var providerSpinner: Spinner
     private lateinit var speedSpinner: Spinner
     private lateinit var langSpinner: Spinner
     private lateinit var voiceSpinner: Spinner
-    private lateinit var voicePresetSpinner: Spinner
+    private lateinit var presetSpinner: Spinner
+    private lateinit var wakeWordInput: EditText
+    private lateinit var instructionsInput: EditText
     private lateinit var handsFreeCheck: CheckBox
-    private lateinit var pauseOnMediaCheck: CheckBox
+    private lateinit var ignoreMediaCheck: CheckBox
     private lateinit var voiceMatchCheck: CheckBox
+    private lateinit var statusView: TextView
+    private lateinit var enrollStatus: TextView
 
-    private var tts: TextToSpeech? = null
-    private var voiceNames: List<String> = listOf("")
-
-    private val permLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { refreshStatus() }
+    private var previewTts: TextToSpeech? = null
+    private var availableVoices: List<Voice> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B0F17")) }
+        val bgDark = Color.parseColor("#05070B")
+        val cardBg = Color.parseColor("#0D131F")
+        val cyan = Color.parseColor("#00D8FF")
+        val green = Color.parseColor("#00FF9D")
+
+        val scroll = ScrollView(this).apply { setBackgroundColor(bgDark) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 72, 48, 72)
+            setPadding(44, 52, 44, 72)
         }
-        scroll.addView(root)
 
-        root.addView(TextView(this).apply {
-            text = "SpaceDive"
-            textSize = 28f
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher_foreground)
+            layoutParams = LinearLayout.LayoutParams(132, 132)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.BLACK)
+                setStroke(4, cyan)
+            }
+            setPadding(12, 12, 12, 12)
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 0, 0, 0)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "SPACEDIVE v3.0"
             setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, 8)
+            textSize = 23f
+            paint.isFakeBoldText = true
         })
-        root.addView(TextView(this).apply {
-            text = "Dynamic Island Voice-Matched Action Agent — works on 5G & Wi-Fi."
-            textSize = 14f
-            setTextColor(Color.parseColor("#9CA3AF"))
-            setPadding(0, 0, 0, 24)
+        titleCol.addView(TextView(this).apply {
+            text = "Futuristic Zero-Error AI Agent"
+            setTextColor(cyan)
+            textSize = 13f
         })
+        header.addView(logo)
+        header.addView(titleCol)
+        root.addView(header)
 
         statusView = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.parseColor("#E5E7EB"))
-            setPadding(32, 24, 32, 24)
-            background = cardBg("#161E2E")
+            setTextColor(green)
+            textSize = 13f
+            setPadding(0, 22, 0, 20)
         }
         root.addView(statusView)
-        root.addView(spacer(18))
 
-        root.addView(label("API Key (Gemini or OpenAI)"))
-        apiKeyInput = EditText(this).apply {
-            hint = "Paste GEMINI_API_KEY or OPENAI_API_KEY"
-            setText(Prefs.getApiKey(this@MainActivity))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#6B7280"))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setPadding(32, 26, 32, 26)
-            background = cardBg("#161E2E")
-        }
-        root.addView(apiKeyInput)
-        root.addView(spacer(14))
+        val aiCard = card(cardBg, cyan)
+        aiCard.addView(label("API Key (Gemini or OpenAI)"))
+        apiKeyInput = editBox("Paste API key", true).apply { setText(Prefs.getApiKey(this@MainActivity)) }
+        aiCard.addView(apiKeyInput)
 
-        root.addView(label("Vision Provider"))
+        aiCard.addView(label("Vision Provider"))
         providerSpinner = spinner(listOf("gemini", "openai"), Prefs.getProvider(this))
-        root.addView(providerSpinner)
-        root.addView(spacer(14))
+        aiCard.addView(providerSpinner)
 
-        root.addView(label("Action Speed"))
+        aiCard.addView(label("Action Speed"))
         speedSpinner = spinner(listOf("fast", "balanced", "deliberate"), Prefs.getSpeed(this))
-        root.addView(speedSpinner)
-        root.addView(spacer(14))
+        aiCard.addView(speedSpinner)
 
-        root.addView(label("Voice Recognition Language"))
+        aiCard.addView(label("Voice Recognition Language"))
         langSpinner = spinner(listOf("en-IN", "te-IN", "hi-IN", "en-US"), Prefs.getVoiceLang(this))
-        root.addView(langSpinner)
-        root.addView(spacer(14))
+        aiCard.addView(langSpinner)
 
-        root.addView(label("Assistant Voice"))
-        voiceSpinner = spinner(listOf("System Default"), "System Default")
-        root.addView(voiceSpinner)
-        root.addView(spacer(14))
+        aiCard.addView(label("Standing Instructions (e.g. respond in telugu)"))
+        instructionsInput = editBox("respond in telugu", false).apply { setText(Prefs.getCustomInstructions(this@MainActivity)) }
+        aiCard.addView(instructionsInput)
+        root.addView(aiCard)
 
-        root.addView(label("Voice Tone / Speed"))
-        voicePresetSpinner = spinner(listOf("Normal", "Deep", "Bright", "Fast"), Prefs.getVoicePreset(this))
-        root.addView(voicePresetSpinner)
-        root.addView(spacer(12))
+        val voiceCard = card(cardBg, green)
+        voiceCard.addView(label("Assistant Voice"))
+        voiceSpinner = spinner(listOf("Loading voices..."), "Loading voices...")
+        voiceCard.addView(voiceSpinner)
 
-        root.addView(actionButton("🔊 Test Voice", "#1F2937") {
+        voiceCard.addView(label("Voice Tone / Speed"))
+        presetSpinner = spinner(listOf("Normal", "Deep", "Bright", "Fast"), Prefs.getVoicePreset(this))
+        voiceCard.addView(presetSpinner)
+
+        voiceCard.addView(actionBtn("Test Voice", Color.parseColor("#162338"), cyan) {
             saveAll()
-            testVoice()
+            speakPreview()
         })
-        root.addView(spacer(18))
 
-        handsFreeCheck = CheckBox(this).apply {
-            text = "Hands-Free Always Listening (Long-Distance)"
-            isChecked = Prefs.isHandsFree(this@MainActivity)
-            setTextColor(Color.WHITE)
-            textSize = 14f
+        handsFreeCheck = check("Hands-Free Long-Distance Mode", Prefs.isHandsFreeEnabled(this))
+        voiceCard.addView(handsFreeCheck)
+
+        voiceCard.addView(label("Wake Word"))
+        wakeWordInput = editBox("spacedive", false).apply { setText(Prefs.getWakeWord(this@MainActivity)) }
+        voiceCard.addView(wakeWordInput)
+
+        ignoreMediaCheck = check("Ignore YouTube / Videos / Music Audio", Prefs.isIgnoreMediaAudio(this))
+        voiceCard.addView(ignoreMediaCheck)
+
+        voiceMatchCheck = check("Respond ONLY to My Voice (Voice Match)", Prefs.isVoiceMatchEnabled(this))
+        voiceCard.addView(voiceMatchCheck)
+
+        enrollStatus = TextView(this).apply {
+            text = if (VoicePrintMatcher.hasEnrollment(this@MainActivity)) "Voice Print: Enrolled" else "Voice Print: Not enrolled yet"
+            setTextColor(Color.parseColor("#9DB5C8"))
+            textSize = 12.5f
+            setPadding(4, 6, 4, 10)
         }
-        root.addView(handsFreeCheck)
+        voiceCard.addView(enrollStatus)
 
-        pauseOnMediaCheck = CheckBox(this).apply {
-            text = "Ignore YouTube / Videos / Music Audio"
-            isChecked = Prefs.isPauseOnMedia(this@MainActivity)
-            setTextColor(Color.WHITE)
-            textSize = 14f
-        }
-        root.addView(pauseOnMediaCheck)
-
-        voiceMatchCheck = CheckBox(this).apply {
-            text = "Only Respond to My Voice (Voice Match)"
-            isChecked = Prefs.isVoiceMatchOnly(this@MainActivity)
-            setTextColor(Color.WHITE)
-            textSize = 14f
-        }
-        root.addView(voiceMatchCheck)
-        root.addView(spacer(8))
-
-        voicePrintStatus = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.parseColor("#93C5FD"))
-            setPadding(8, 4, 8, 8)
-        }
-        root.addView(voicePrintStatus)
-
-        root.addView(actionButton("🎙 Enroll My Voice (Speak for 3 sec)", "#0F766E") {
-            enrollVoice()
+        voiceCard.addView(actionBtn("Enroll My Voice (Speak 3s)", Color.parseColor("#112B26"), green) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+                return@actionBtn
+            }
+            enrollStatus.text = "Listening 3s... Say: Hey SpaceDive open YouTube"
+            thread {
+                val (ok, msg) = VoicePrintMatcher.enrollFromMic(this, 3000)
+                runOnUiThread {
+                    enrollStatus.text = msg
+                    if (ok) voiceMatchCheck.isChecked = true
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
         })
-        root.addView(spacer(10))
+        root.addView(voiceCard)
 
-        root.addView(label("Wake Word (strict — prevents random triggers)"))
-        wakeWordInput = EditText(this).apply {
-            hint = "spacedive"
-            setText(Prefs.getWakeWord(this@MainActivity))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#6B7280"))
-            setPadding(32, 24, 32, 24)
-            background = cardBg("#161E2E")
-        }
-        root.addView(wakeWordInput)
-        root.addView(spacer(14))
-
-        root.addView(label("Custom Standing Instructions"))
-        instructionsInput = EditText(this).apply {
-            hint = "e.g. respond in telugu, prefer Blinkit for groceries"
-            setText(Prefs.getCustomInstructions(this@MainActivity))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#6B7280"))
-            setPadding(32, 24, 32, 24)
-            background = cardBg("#161E2E")
-        }
-        root.addView(instructionsInput)
-        root.addView(spacer(20))
-
-        root.addView(actionButton("1. Grant Mic & Camera Permissions", "#1F2937") {
-            permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
-        })
-        root.addView(spacer(10))
-
-        root.addView(actionButton("2. Allow Floating Overlay Permission", "#1F2937") {
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-        })
-        root.addView(spacer(10))
-
-        root.addView(actionButton("3. Enable SpaceDive Accessibility Service", "#1F2937") {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        })
-        root.addView(spacer(18))
-
-        root.addView(actionButton("Save & Launch Dynamic Island", "#2563EB") {
+        root.addView(actionBtn("Save & Launch Dynamic Island", cyan, Color.BLACK) {
             saveAll()
             val svc = SpaceDiveAccessibilityService.instance
-            if (!Settings.canDrawOverlays(this)) {
-                Toast.makeText(this, "Enable Floating Overlay permission first (Step 2)", Toast.LENGTH_LONG).show()
-                return@actionButton
+            if (svc != null) {
+                svc.reloadVoiceSettings()
+                svc.showFloatingBar()
+                Toast.makeText(this, "SpaceDive v3.0 Active!", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Enable SpaceDive Accessibility Service first", Toast.LENGTH_LONG).show()
             }
-            if (svc == null) {
-                Toast.makeText(this, "Enable SpaceDive Accessibility Service first (Step 3)", Toast.LENGTH_LONG).show()
-                return@actionButton
-            }
-            if (Prefs.getApiKey(this).isBlank()) {
-                Toast.makeText(this, "Paste your API key first", Toast.LENGTH_LONG).show()
-                return@actionButton
-            }
-            svc.showFloatingBar()
-            svc.reloadVoiceSettings()
-            Toast.makeText(this, "SpaceDive Dynamic Island is live!", Toast.LENGTH_SHORT).show()
-            moveTaskToBack(true)
         })
 
-        setContentView(scroll)
-        loadAvailableVoices()
-    }
+        root.addView(actionBtn("1. Grant Overlay Permission", Color.parseColor("#141E30"), Color.WHITE) {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        })
+        root.addView(actionBtn("2. Enable Accessibility Service", Color.parseColor("#141E30"), Color.WHITE) {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        root.addView(actionBtn("3. Grant Microphone Permission", Color.parseColor("#141E30"), Color.WHITE) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+        })
 
-    override fun onResume() {
-        super.onResume()
+        scroll.addView(root)
+        setContentView(scroll)
+
+        initPreviewTts()
         refreshStatus()
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        tts?.shutdown()
-    }
+    override fun onResume() { super.onResume(); refreshStatus() }
+    override fun onDestroy() { try { previewTts?.shutdown() } catch (_: Throwable) {}; super.onDestroy() }
 
-    private fun enrollVoice() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "Grant Microphone permission first (Step 1)", Toast.LENGTH_LONG).show()
-            return
-        }
-        val wasHandsFree = Prefs.isHandsFree(this)
-        Prefs.setHandsFree(this, false)
-        SpaceDiveAccessibilityService.instance?.reloadVoiceSettings()
-        voicePrintStatus.text = "Recording (3 sec)... Say: 'Hey SpaceDive, open YouTube'"
-        Thread {
-            try { Thread.sleep(300L) } catch (_: Exception) {}
-            val sample = VoicePrintMatcher.recordSample(3000)
-            val fp = sample?.let { VoicePrintMatcher.extractFingerprint(it) }
-            runOnUiThread {
-                Prefs.setHandsFree(this, wasHandsFree || handsFreeCheck.isChecked)
-                if (fp != null) {
-                    Prefs.setVoicePrint(this, fp)
-                    Prefs.setVoiceMatchOnly(this, true)
-                    voiceMatchCheck.isChecked = true
-                    Toast.makeText(this, "Your voiceprint is saved!", Toast.LENGTH_LONG).show()
-                } else {
-                    voicePrintStatus.text = "Voice too quiet — tap Enroll and speak clearly for 3 sec."
-                }
-                SpaceDiveAccessibilityService.instance?.reloadVoiceSettings()
-                refreshStatus()
+    private fun darkAdapter(items: List<String>): ArrayAdapter<String> =
+        object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.setTextColor(Color.WHITE)
+                v.setPadding(24, 18, 24, 18)
+                return v
             }
-        }.start()
-    }
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getDropDownView(position, convertView, parent) as TextView
+                v.setTextColor(Color.WHITE)
+                v.setBackgroundColor(Color.parseColor("#131C2B"))
+                v.setPadding(28, 22, 28, 22)
+                return v
+            }
+        }
 
-    private fun loadAvailableVoices() {
-        tts = TextToSpeech(this) { status ->
+    private fun initPreviewTts() {
+        previewTts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val all = tts?.voices.orEmpty()
-                    .filter { !it.isNetworkConnectionRequired }
-                    .sortedWith(compareBy<android.speech.tts.Voice>(
-                        { val tag = it.locale.toLanguageTag(); if (tag.startsWith("te") || tag == "en-IN" || tag.startsWith("hi")) 0 else 1 },
-                        { it.locale.toLanguageTag() },
-                        { it.name }
-                    ))
-                    .take(25)
-                val labels = mutableListOf("System Default")
-                val names = mutableListOf("")
-                for (v in all) {
-                    labels.add("${v.locale.toLanguageTag()} • ${v.name.takeLast(14)}")
-                    names.add(v.name)
-                }
-                voiceNames = names
+                val all = try { previewTts?.voices?.toList().orEmpty() } catch (_: Throwable) { emptyList() }
+                val sorted = all.sortedWith(compareBy(
+                    { !(it.locale.language == "te") },
+                    { !(it.locale.language == "en" && it.locale.country == "IN") },
+                    { it.name }
+                )).take(35)
+                availableVoices = sorted
+                val labels = sorted.map { "${it.locale.displayLanguage} (${it.locale.country}) - ${it.name.takeLast(14)}" }
                 runOnUiThread {
-                    voiceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, labels)
-                    val saved = Prefs.getVoiceName(this)
-                    val idx = names.indexOf(saved)
-                    if (idx >= 0) voiceSpinner.setSelection(idx)
+                    if (labels.isNotEmpty()) {
+                        val saved = Prefs.getTtsVoiceName(this)
+                        val idx = sorted.indexOfFirst { it.name == saved }.coerceAtLeast(0)
+                        voiceSpinner.adapter = darkAdapter(labels)
+                        voiceSpinner.setSelection(idx)
+                    }
                 }
             }
         }
     }
 
-    private fun testVoice() {
-        val engine = tts ?: return
-        engine.language = Locale.forLanguageTag(Prefs.getVoiceLang(this))
-        val chosen = Prefs.getVoiceName(this)
-        if (chosen.isNotEmpty()) {
-            engine.voices?.firstOrNull { it.name == chosen }?.let { engine.voice = it }
+    private fun speakPreview() {
+        val tts = previewTts ?: return
+        val idx = voiceSpinner.selectedItemPosition
+        if (idx in availableVoices.indices) {
+            try { tts.voice = availableVoices[idx] } catch (_: Throwable) {}
+        } else {
+            try { tts.language = Locale("en", "IN") } catch (_: Throwable) {}
         }
-        when (Prefs.getVoicePreset(this)) {
-            "Deep" -> { engine.setPitch(0.75f); engine.setSpeechRate(0.95f) }
-            "Bright" -> { engine.setPitch(1.25f); engine.setSpeechRate(1.05f) }
-            "Fast" -> { engine.setPitch(1.0f); engine.setSpeechRate(1.30f) }
-            else -> { engine.setPitch(1.0f); engine.setSpeechRate(1.0f) }
+        when (presetSpinner.selectedItem.toString()) {
+            "Deep" -> { tts.setPitch(0.82f); tts.setSpeechRate(0.98f) }
+            "Bright" -> { tts.setPitch(1.18f); tts.setSpeechRate(1.06f) }
+            "Fast" -> { tts.setPitch(1.02f); tts.setSpeechRate(1.28f) }
+            else -> { tts.setPitch(1.0f); tts.setSpeechRate(1.05f) }
         }
-        engine.speak("SpaceDive is ready for your command.", TextToSpeech.QUEUE_FLUSH, null, "test")
+        tts.speak("SpaceDive version three is online and ready.", TextToSpeech.QUEUE_FLUSH, null, "test")
     }
 
     private fun saveAll() {
@@ -305,63 +271,86 @@ class MainActivity : AppCompatActivity() {
         Prefs.setProvider(this, providerSpinner.selectedItem.toString())
         Prefs.setSpeed(this, speedSpinner.selectedItem.toString())
         Prefs.setVoiceLang(this, langSpinner.selectedItem.toString())
-        val vIdx = voiceSpinner.selectedItemPosition
-        if (vIdx in voiceNames.indices) Prefs.setVoiceName(this, voiceNames[vIdx])
-        Prefs.setVoicePreset(this, voicePresetSpinner.selectedItem.toString())
-        Prefs.setHandsFree(this, handsFreeCheck.isChecked)
-        Prefs.setPauseOnMedia(this, pauseOnMediaCheck.isChecked)
-        Prefs.setVoiceMatchOnly(this, voiceMatchCheck.isChecked)
-        Prefs.setWakeWord(this, wakeWordInput.text.toString())
         Prefs.setCustomInstructions(this, instructionsInput.text.toString())
+        Prefs.setVoicePreset(this, presetSpinner.selectedItem.toString())
+        val vIdx = voiceSpinner.selectedItemPosition
+        if (vIdx in availableVoices.indices) Prefs.setTtsVoiceName(this, availableVoices[vIdx].name)
+        Prefs.setHandsFreeEnabled(this, handsFreeCheck.isChecked)
+        Prefs.setWakeWord(this, wakeWordInput.text.toString().ifBlank { "spacedive" })
+        Prefs.setIgnoreMediaAudio(this, ignoreMediaCheck.isChecked)
+        Prefs.setVoiceMatchEnabled(this, voiceMatchCheck.isChecked)
+        SpaceDiveAccessibilityService.instance?.reloadVoiceSettings()
+        SpaceDiveAccessibilityService.instance?.refreshHandsFreeState()
     }
 
     private fun refreshStatus() {
+        val ov = Settings.canDrawOverlays(this)
+        val acc = SpaceDiveAccessibilityService.instance != null
         val mic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val cam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        val overlay = Settings.canDrawOverlays(this)
-        val access = SpaceDiveAccessibilityService.instance != null
-        statusView.text = buildString {
-            appendLine("Setup Checklist:")
-            appendLine("• Microphone & Camera: ${if (mic && cam) "READY" else "Tap Step 1"}")
-            appendLine("• Floating Overlay: ${if (overlay) "READY" else "Tap Step 2"}")
-            append("• Accessibility Control: ${if (access) "READY" else "Tap Step 3"}")
+        statusView.text = "Overlay: ${if (ov) "ON" else "OFF"}  |  Accessibility: ${if (acc) "ON" else "OFF"}  |  Mic: ${if (mic) "ON" else "OFF"}"
+    }
+
+    private fun card(bg: Int, stroke: Int): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(34, 28, 34, 30)
+        background = GradientDrawable().apply {
+            cornerRadius = 36f
+            setColor(bg)
+            setStroke(2, Color.argb(90, Color.red(stroke), Color.green(stroke), Color.blue(stroke)))
         }
-        val enrolled = Prefs.getVoicePrint(this) != null
-        voicePrintStatus.text = if (enrolled) "Voiceprint: ENROLLED (responds only to your voice)" else "Voiceprint: Not enrolled yet"
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = 28 }
     }
 
-    private fun label(text: String) = TextView(this).apply {
+    private fun label(text: String): TextView = TextView(this).apply {
         this.text = text
-        textSize = 13f
-        setTextColor(Color.parseColor("#9CA3AF"))
-        setPadding(4, 0, 0, 8)
+        setTextColor(Color.parseColor("#8FA8BF"))
+        textSize = 12.5f
+        setPadding(4, 14, 4, 6)
     }
 
-    private fun spinner(items: List<String>, current: String) = Spinner(this).apply {
-        adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, items)
-        val idx = items.indexOf(current)
-        if (idx >= 0) setSelection(idx)
-        setBackgroundColor(Color.parseColor("#161E2E"))
-        setPadding(24, 16, 24, 16)
-    }
-
-    private fun actionButton(text: String, hex: String, onClick: () -> Unit) = Button(this).apply {
-        this.text = text
-        isAllCaps = false
-        textSize = 15f
+    private fun editBox(hintText: String, password: Boolean): EditText = EditText(this).apply {
+        hint = hintText
+        setHintTextColor(Color.parseColor("#54687A"))
         setTextColor(Color.WHITE)
-        gravity = Gravity.CENTER
-        setPadding(32, 28, 32, 28)
-        background = cardBg(hex)
+        textSize = 14f
+        setPadding(24, 20, 24, 20)
+        background = GradientDrawable().apply {
+            cornerRadius = 22f
+            setColor(Color.parseColor("#131C2B"))
+            setStroke(2, Color.parseColor("#22324A"))
+        }
+        if (password) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+    }
+
+    private fun spinner(items: List<String>, selected: String): Spinner = Spinner(this).apply {
+        adapter = darkAdapter(items)
+        setSelection(items.indexOf(selected).coerceAtLeast(0))
+        background = GradientDrawable().apply {
+            cornerRadius = 22f
+            setColor(Color.parseColor("#131C2B"))
+            setStroke(2, Color.parseColor("#22324A"))
+        }
+    }
+
+    private fun check(text: String, checked: Boolean): CheckBox = CheckBox(this).apply {
+        this.text = text
+        isChecked = checked
+        setTextColor(Color.WHITE)
+        textSize = 13.5f
+        setPadding(8, 12, 8, 12)
+    }
+
+    private fun actionBtn(text: String, bg: Int, fg: Int, onClick: () -> Unit): Button = Button(this).apply {
+        this.text = text
+        setTextColor(fg)
+        isAllCaps = false
+        textSize = 14.5f
+        background = GradientDrawable().apply { cornerRadius = 26f; setColor(bg) }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = 16 }
         setOnClickListener { onClick() }
-    }
-
-    private fun cardBg(hex: String) = GradientDrawable().apply {
-        setColor(Color.parseColor(hex))
-        cornerRadius = 28f
-    }
-
-    private fun spacer(dp: Int) = Space(this).apply {
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp)
     }
 }

@@ -1,7 +1,10 @@
 package com.spacedive.mobile
 
+import android.content.Context
 import android.util.Base64
-import kotlinx.coroutines.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -9,275 +12,332 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
 
 class VisionAgentEngine(
-    private val service: SpaceDiveAccessibilityService,
-    private val scope: CoroutineScope
+    private val context: Context,
+    private val service: SpaceDiveAccessibilityService
 ) {
+    @Volatile
+    private var cancelled = false
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
-    private var activeJob: Job? = null
-    private val steeringQueue = mutableListOf<String>()
+    fun cancel() { cancelled = true }
 
-    private val riskyKeywords = listOf(
-        "send", "delete", "remove", "pay", "purchase", "buy", "checkout",
-        "transfer", "uninstall", "post", "publish", "submit", "order", "call"
-    )
+    suspend fun runGoal(goal: String) {
+        cancelled = false
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isEmpty()) return
 
-    private val systemPrompt = """
-You are SpaceDive, a fast real-time Android Action Agent (like OpenAI Skydive) that understands English, Telugu, and Hinglish.
-You are ALWAYS in Action Mode and execute tasks directly on screen.
-You receive a live screenshot + compact UI node coordinates (0-1000 scale).
-Return ONLY one JSON object:
-{"thought":"brief","action":"tap|long_press|swipe|type|key|open_app|wait|done","x":500,"y":500,"x2":500,"y2":200,"duration_ms":250,"text":"","press_enter":false,"key":"BACK","app":"","message":"","requires_confirmation":false}
-
-Critical Rules:
-- Open apps directly with action="open_app" and the app's name (e.g. "YouTube", "Blinkit", "Instagram", "Gmail", "CapCut").
-- KEYBOARD SEARCH ONLY: NEVER tap any microphone, voice-search, or [MIC-DO-NOT-TAP] icon inside any app! To search in YouTube, Blinkit, Instagram, Chrome, etc., ALWAYS tap the text search box ([INPUT]) or magnifying glass icon, then use action="type" with press_enter=true so it searches by keyboard.
-- Use the provided UI node coordinates when available for pinpoint taps.
-- Set requires_confirmation=true before sending messages, posting comments, deleting, paying, or placing orders.
-- When finished, return action="done" with a short friendly spoken message.
-""".trimIndent()
-
-    fun isBusy(): Boolean = activeJob?.isActive == true
-
-    fun submitUserPrompt(prompt: String) {
-        if (activeJob?.isActive == true) {
-            synchronized(steeringQueue) { steeringQueue.add(prompt) }
-            service.updateStatus("Steering: $prompt")
-            return
-        }
-        steeringQueue.clear()
-        activeJob = scope.launch { runTaskLoop(prompt) }
-    }
-
-    fun stopCurrentTask(reason: String) {
-        activeJob?.cancel()
-        activeJob = null
-        service.setWorking(false)
-        service.updateStatus(reason)
-    }
-
-    private suspend fun runTaskLoop(goal: String) {
         service.setWorking(true)
         try {
-            if (tryFastPath(goal)) return
+            if (tryInstantLocalCommand(cleanGoal)) return
+
+            var effectiveGoal = cleanGoal
+            val openAndMatch = Regex("^(?:open|launch|start)\\s+([a-z0-9 ._]+?)\\s+(?:and|then)\\s+(.+)$", RegexOption.IGNORE_CASE)
+                .find(cleanGoal)
+            if (openAndMatch != null) {
+                val appName = openAndMatch.groupValues[1].trim()
+                val rest = openAndMatch.groupValues[2].trim()
+                service.updateStatus("Opening $appName...")
+                val res = service.openAppByName(appName)
+                if (res.startsWith("Opened")) {
+                    delay(1150L)
+                    if (cancelled) return
+                    if (tryInstantLocalCommand(rest)) return
+                    effectiveGoal = rest
+                }
+            }
+
+            val apiKey = Prefs.getApiKey(context)
+            if (apiKey.isBlank()) {
+                service.updateStatus("Set API key in SpaceDive")
+                service.speak("Please set your API key in SpaceDive.")
+                return
+            }
 
             val history = mutableListOf<String>()
-            val delayMs = when (Prefs.getSpeed(service)) {
-                "deliberate" -> 900L
-                "balanced" -> 350L
-                else -> 50L
-            }
-
-            service.updateStatus("Starting: $goal")
-
-            for (step in 1..20) {
-                if (!currentCoroutineContext().isActive) return
-                val jpeg = service.captureScreenJpeg(420, 45)
-                if (jpeg == null) {
-                    service.updateStatus("Screen capture failed")
+            for (step in 1..10) {
+                if (cancelled) {
+                    service.updateStatus("Stopped")
                     return
                 }
-                val uiTree = service.dumpCompactUiTree()
-                val steers = synchronized(steeringQueue) { steeringQueue.toList() }
+                service.updateStatus("Step $step: Thinking...")
+                val uiTree = service.dumpCompactUiTree(35)
+                val jpeg = service.captureScreenJpeg(maxWidth = 480, quality = 48)
+                if (cancelled) return
 
-                val plan = try {
-                    withContext(Dispatchers.IO) { callVisionApi(goal, jpeg, uiTree, history, steers) }
-                } catch (e: Exception) {
-                    service.updateStatus("API error: ${e.message?.take(50)}")
+                val decision = queryVisionModel(effectiveGoal, uiTree, jpeg, history, step)
+                if (decision == null) {
+                    service.updateStatus("Network slow — try again")
                     return
                 }
 
-                val action = plan.optString("action", "done").lowercase()
-                val thought = plan.optString("thought", "")
-                val msg = plan.optString("message", "")
-                service.updateStatus("Step $step: ${msg.ifEmpty { thought }.take(46)}")
+                val action = decision.optString("action", "").lowercase().trim()
+                val say = decision.optString("say", "").trim()
+                val reason = decision.optString("reason", action).trim()
 
                 if (action == "done") {
-                    val doneMsg = msg.ifEmpty { "Done!" }
-                    service.updateStatus(doneMsg)
-                    service.speak(doneMsg)
+                    val msg = say.ifBlank { reason.ifBlank { "Done." } }
+                    service.updateStatus(msg)
+                    service.speak(msg)
+                    return
+                }
+                if (action == "error") {
+                    service.updateStatus(reason)
                     return
                 }
 
-                if (isRisky(plan)) {
-                    val allowed = awaitConfirmation("Action: $action", msg.ifEmpty { thought })
-                    if (!allowed) {
-                        service.updateStatus("Cancelled")
-                        service.speak("Cancelled")
-                        return
-                    }
-                }
+                service.updateStatus(reason.ifBlank { action })
+                val execResult = executeAction(decision)
+                history.add("Step $step: $action -> $execResult")
 
-                val result = when (action) {
-                    "open_app" -> service.openAppByName(plan.optString("app", ""))
-                    "tap" -> service.performTap(plan.optDouble("x", 500.0), plan.optDouble("y", 500.0))
-                    "long_press" -> service.performTap(plan.optDouble("x", 500.0), plan.optDouble("y", 500.0), 650L)
-                    "swipe" -> service.performSwipe(
-                        plan.optDouble("x", 500.0), plan.optDouble("y", 780.0),
-                        plan.optDouble("x2", 500.0), plan.optDouble("y2", 220.0),
-                        plan.optLong("duration_ms", 260L)
-                    )
-                    "type" -> service.performType(plan.optString("text", ""), plan.optBoolean("press_enter", false))
-                    "key" -> service.performSystemKey(plan.optString("key", "BACK"))
-                    "wait" -> { delay(plan.optLong("duration_ms", 600L).coerceIn(200L, 3000L)); "wait" }
-                    else -> "noop"
+                val waitMs = when (Prefs.getSpeed(context)) {
+                    "fast" -> 550L
+                    "deliberate" -> 1250L
+                    else -> 850L
                 }
-                history.add("$step: $result ($thought)")
-                delay(delayMs)
+                delay(waitMs)
             }
-            service.updateStatus("Reached max steps")
-            service.speak("Reached max steps")
+            service.updateStatus("Done")
         } finally {
             service.setWorking(false)
         }
     }
 
-    private suspend fun tryFastPath(goal: String): Boolean {
-        val g = goal.trim().lowercase().trimEnd('.', '!', '?')
-        when (g) {
-            "home", "go home" -> { service.performSystemKey("HOME"); service.updateStatus("Home"); return true }
-            "back", "go back" -> { service.performSystemKey("BACK"); service.updateStatus("Back"); return true }
-            "recents", "recent apps" -> { service.performSystemKey("RECENTS"); service.updateStatus("Recents"); return true }
-            "scroll down" -> { service.performSwipe(500.0, 780.0, 500.0, 220.0); service.updateStatus("Scrolled down"); return true }
-            "scroll up" -> { service.performSwipe(500.0, 220.0, 500.0, 780.0); service.updateStatus("Scrolled up"); return true }
+    private suspend fun tryInstantLocalCommand(cmd: String): Boolean {
+        val low = cmd.lowercase().trim()
+        when {
+            low == "go home" || low == "home" -> { service.performHome(); service.updateStatus("Home"); return true }
+            low == "go back" || low == "back" -> { service.performBack(); service.updateStatus("Back"); return true }
+            low == "recents" || low == "recent apps" -> { service.performRecents(); service.updateStatus("Recents"); return true }
+            low.startsWith("scroll down") || low == "swipe up" -> {
+                service.swipeNormalized(500.0, 760.0, 500.0, 260.0, 260L); service.updateStatus("Scrolled down"); return true
+            }
+            low.startsWith("scroll up") || low == "swipe down" -> {
+                service.swipeNormalized(500.0, 280.0, 500.0, 780.0, 260L); service.updateStatus("Scrolled up"); return true
+            }
+            low.startsWith("swipe left") -> {
+                service.swipeNormalized(820.0, 500.0, 180.0, 500.0, 240L); service.updateStatus("Swiped left"); return true
+            }
+            low.startsWith("swipe right") -> {
+                service.swipeNormalized(180.0, 500.0, 820.0, 500.0, 240L); service.updateStatus("Swiped right"); return true
+            }
         }
-        val m = Regex("^(?:open|launch|start)\\s+([a-z0-9 ._-]+)$").find(g)
-        if (m != null && !g.contains(" and ") && !g.contains(" to ")) {
-            val res = service.openAppByName(m.groupValues[1])
-            service.updateStatus(res)
-            service.speak(res)
-            return true
+
+        if ((low.startsWith("open ") || low.startsWith("launch ")) && !low.contains(" and ") && !low.contains(" then ")) {
+            val target = cmd.substringAfter(" ").trim()
+            val opened = service.openAppByName(target)
+            if (opened.startsWith("Opened")) { service.updateStatus(opened); return true }
+            if (service.tapNodeByText(target)) { service.updateStatus("Opened $target"); return true }
         }
-        val sMatch = Regex("^(?:search|search for|find)\\s+(.+)$").find(g)
-        if (sMatch != null && service.quickLocalSearch(sMatch.groupValues[1])) {
-            service.updateStatus("Searched: ${sMatch.groupValues[1]}")
-            return true
+
+        val searchMatch = Regex("^(?:search(?:\\s+for)?|find)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cmd)
+        if (searchMatch != null) {
+            val query = searchMatch.groupValues[1].trim()
+            if (query.isNotEmpty() && service.quickLocalSearch(query)) {
+                service.updateStatus("Searched: $query")
+                return true
+            }
         }
-        val tMatch = Regex("^(?:tap|click|play|select)\\s+(.+)$").find(g)
-        if (tMatch != null && service.tapNodeByText(tMatch.groupValues[1])) {
-            service.updateStatus("Tapped: ${tMatch.groupValues[1]}")
-            return true
+
+        val tapMatch = Regex("^(?:tap|click|press|play|select)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cmd)
+        if (tapMatch != null) {
+            val target = tapMatch.groupValues[1].trim()
+            if (target.isNotEmpty() && service.tapNodeByText(target)) {
+                service.updateStatus("Tapped $target")
+                return true
+            }
         }
         return false
     }
 
-    private fun isRisky(plan: JSONObject): Boolean {
-        if (plan.optBoolean("requires_confirmation", false)) return true
-        val blob = "${plan.optString("thought")} ${plan.optString("message")} ${plan.optString("text")}".lowercase()
-        return riskyKeywords.any { Regex("\\b$it\\b").containsMatchIn(blob) }
-    }
-
-    private suspend fun awaitConfirmation(reason: String, detail: String): Boolean =
-        suspendCancellableCoroutine { cont ->
-            service.askUserConfirmation(reason, detail) { ok, _ ->
-                if (cont.isActive) cont.resume(ok)
-            }
-        }
-
-    private fun callVisionApi(
-        goal: String,
-        jpeg: ByteArray,
-        uiTree: String,
-        history: List<String>,
-        steers: List<String>
-    ): JSONObject {
-        val apiKey = Prefs.getApiKey(service)
-        require(apiKey.isNotBlank()) { "API key not set" }
-        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-
-        val prompt = buildString {
-            appendLine("GOAL: $goal")
-            val rules = Prefs.getCustomInstructions(service)
-            if (rules.isNotBlank()) appendLine("CUSTOM RULES: $rules")
-            if (steers.isNotEmpty()) appendLine("LIVE STEERING: ${steers.takeLast(3).joinToString(" | ")}")
-            if (history.isNotEmpty()) appendLine("DONE:\n${history.takeLast(5).joinToString("\n")}")
-            if (uiTree.isNotBlank()) appendLine("UI NODES:\n$uiTree")
-        }
-
-        return if (Prefs.getProvider(service) == "openai") callOpenAi(apiKey, prompt, b64) else callGemini(apiKey, prompt, b64)
-    }
-
-    private fun callGemini(apiKey: String, prompt: String, b64: String): JSONObject {
-        val models = listOf("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash")
-        var lastError = "No response"
-        for (model in models) {
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
-            val genCfg = JSONObject().apply {
-                put("temperature", 0.0)
-                put("maxOutputTokens", 140)
-                put("responseMimeType", "application/json")
-                if (model.startsWith("gemini-2.5")) {
-                    put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                }
-            }
-            val body = JSONObject().apply {
-                put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
-                put("contents", JSONArray().put(JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().apply {
-                        put(JSONObject().put("text", prompt))
-                        put(JSONObject().put("inlineData", JSONObject().apply {
-                            put("mimeType", "image/jpeg")
-                            put("data", b64)
-                        }))
-                    })
-                }))
-                put("generationConfig", genCfg)
-            }
-            val req = Request.Builder()
-                .url(url)
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            http.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val root = JSONObject(resp.body?.string().orEmpty())
-                    val text = root.getJSONArray("candidates").getJSONObject(0)
-                        .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
-                    return JSONObject(text.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim())
-                }
-                lastError = "HTTP ${resp.code} ($model)"
-                if (resp.code == 503 || resp.code == 429 || resp.code == 500 || resp.code == 404) {
-                    Thread.sleep(600L)
+    private suspend fun executeAction(d: JSONObject): String {
+        return when (d.optString("action", "").lowercase().trim()) {
+            "open_app" -> service.openAppByName(d.optString("app", ""))
+            "tap" -> {
+                val nx = d.optDouble("x", -1.0)
+                val ny = d.optDouble("y", -1.0)
+                if (nx >= 0 && ny >= 0) {
+                    val (px, py) = service.normToPx(nx, ny)
+                    service.showTapHighlight(px, py)
+                    service.tapPx(px, py)
+                    "Tapped ($nx,$ny)"
                 } else {
-                    error(lastError)
+                    val t = d.optString("text", "")
+                    if (service.tapNodeByText(t)) "Tapped $t" else "Tap failed"
                 }
             }
+            "tap_text" -> {
+                val t = d.optString("text", "")
+                if (service.tapNodeByText(t)) "Tapped $t" else "Not found: $t"
+            }
+            "search" -> {
+                val q = d.optString("text", "")
+                if (service.quickLocalSearch(q)) "Searched $q" else "Search box not found"
+            }
+            "type" -> service.typeTextInFocusedOrSearch(d.optString("text", ""), d.optBoolean("submit", true))
+            "swipe" -> {
+                service.swipeNormalized(
+                    d.optDouble("x1", 500.0), d.optDouble("y1", 750.0),
+                    d.optDouble("x2", 500.0), d.optDouble("y2", 250.0),
+                    d.optLong("duration", 260L)
+                )
+                "Swiped"
+            }
+            "back" -> { service.performBack(); "Back" }
+            "home" -> { service.performHome(); "Home" }
+            "wait" -> { delay(900L); "Waited" }
+            else -> "Ignored"
         }
-        error(lastError)
     }
 
-    private fun callOpenAi(apiKey: String, prompt: String, b64: String): JSONObject {
-        val body = JSONObject().apply {
-            put("model", "gpt-4o-mini")
-            put("temperature", 0.0)
-            put("max_tokens", 200)
-            put("response_format", JSONObject().put("type", "json_object"))
-            put("messages", JSONArray().apply {
-                put(JSONObject().put("role", "system").put("content", systemPrompt))
-                put(JSONObject().put("role", "user").put("content", JSONArray().apply {
-                    put(JSONObject().put("type", "text").put("text", prompt))
-                    put(JSONObject().put("type", "image_url").put("image_url",
-                        JSONObject().put("url", "data:image/jpeg;base64,$b64")))
-                }))
-            })
+    private suspend fun queryVisionModel(
+        goal: String, uiTree: String, jpeg: ByteArray?, history: List<String>, step: Int
+    ): JSONObject? = withContext(Dispatchers.IO) {
+        val provider = Prefs.getProvider(context)
+        val apiKey = Prefs.getApiKey(context)
+        val custom = Prefs.getCustomInstructions(context)
+
+        val sysPrompt = buildString {
+            append("You are SpaceDive, an ultra-fast Android phone control agent. Always act immediately (Action Mode only).\n")
+            append("CRITICAL RULES:\n")
+            append("1. KEYBOARD-ONLY SEARCH: NEVER tap any microphone, voice search, or [MIC-DO-NOT-TAP] icon. To search, use action \"search\" with \"text\", OR tap the text search box / magnifying glass and use \"type\".\n")
+            append("2. Return ONLY ONE raw JSON object (no markdown, no explanation).\n")
+            append("Allowed actions:\n")
+            append("- {\"action\":\"open_app\",\"app\":\"YouTube\",\"reason\":\"Opening YouTube\"}\n")
+            append("- {\"action\":\"search\",\"text\":\"query\",\"reason\":\"Searching query\"}\n")
+            append("- {\"action\":\"tap\",\"x\":500,\"y\":300,\"reason\":\"Tapping item\"} (x,y in 0..1000)\n")
+            append("- {\"action\":\"tap_text\",\"text\":\"exact label\",\"reason\":\"Tapping button\"}\n")
+            append("- {\"action\":\"type\",\"text\":\"hello\",\"submit\":true,\"reason\":\"Typing\"}\n")
+            append("- {\"action\":\"swipe\",\"x1\":500,\"y1\":750,\"x2\":500,\"y2\":250,\"reason\":\"Scrolling\"}\n")
+            append("- {\"action\":\"back\",\"reason\":\"Going back\"} or {\"action\":\"home\",\"reason\":\"Going home\"}\n")
+            append("- {\"action\":\"done\",\"say\":\"Short spoken reply\",\"reason\":\"Completed\"}\n")
+            if (custom.isNotBlank()) append("User standing instructions: ").append(custom).append("\n")
         }
-        val req = Request.Builder()
-            .url("[https://api.openai.com/v1/chat/completions](https://api.openai.com/v1/chat/completions)")
-            .header("Authorization", "Bearer $apiKey")
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            val root = JSONObject(resp.body?.string().orEmpty())
-            val text = root.getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").getString("content")
-            return JSONObject(text.trim())
+
+        val userPrompt = buildString {
+            append("Goal: ").append(goal).append("\nStep: ").append(step).append("\n")
+            if (history.isNotEmpty()) append("Previous steps:\n").append(history.takeLast(4).joinToString("\n")).append("\n")
+            if (uiTree.isNotBlank()) append("Visible UI nodes (0..1000 coords):\n").append(uiTree)
         }
+
+        if (provider == "openai") callOpenAi(apiKey, sysPrompt, userPrompt, jpeg)
+        else callGeminiWithFallback(apiKey, sysPrompt, userPrompt, jpeg)
+    }
+
+    private fun callGeminiWithFallback(
+        apiKey: String, sysPrompt: String, userPrompt: String, jpeg: ByteArray?
+    ): JSONObject? {
+        val models = listOf(
+            "gemini-2.5-flash-lite" to true,
+            "gemini-3.5-flash-lite" to false,
+            "gemini-3.8-flash" to false
+        )
+        val b64 = jpeg?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+        var lastErr = "timeout"
+
+        for ((model, disableThinking) in models) {
+            if (cancelled) return null
+            var resultObj: JSONObject? = null
+            try {
+                val parts = JSONArray().apply {
+                    put(JSONObject().put("text", userPrompt))
+                    if (b64 != null) {
+                        put(JSONObject().put("inline_data", JSONObject()
+                            .put("mime_type", "image/jpeg")
+                            .put("data", b64)))
+                    }
+                }
+                val genCfg = JSONObject()
+                    .put("temperature", 0.1)
+                    .put("maxOutputTokens", 220)
+                    .put("responseMimeType", "application/json")
+                if (disableThinking) {
+                    genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                }
+
+                val payload = JSONObject()
+                    .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysPrompt))))
+                    .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+                    .put("generationConfig", genCfg)
+
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+                val req = Request.Builder()
+                    .url(url)
+                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                http.newCall(req).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        lastErr = "HTTP ${resp.code}"
+                        return@use
+                    }
+                    val txt = JSONObject(bodyStr)
+                        .optJSONArray("candidates")?.optJSONObject(0)
+                        ?.optJSONObject("content")?.optJSONArray("parts")
+                        ?.optJSONObject(0)?.optString("text", "").orEmpty()
+                    val parsed = extractJsonObject(txt)
+                    if (parsed != null) resultObj = parsed else lastErr = "bad json"
+                }
+            } catch (t: Throwable) {
+                lastErr = t.message?.take(40) ?: "timeout"
+            }
+            if (resultObj != null) return resultObj
+        }
+        return JSONObject().put("action", "error").put("reason", "Network busy ($lastErr)")
+    }
+
+    private fun callOpenAi(
+        apiKey: String, sysPrompt: String, userPrompt: String, jpeg: ByteArray?
+    ): JSONObject? {
+        try {
+            val contentArr = JSONArray().apply {
+                put(JSONObject().put("type", "text").put("text", userPrompt))
+                if (jpeg != null) {
+                    val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+                    put(JSONObject().put("type", "image_url")
+                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64").put("detail", "low")))
+                }
+            }
+            val payload = JSONObject()
+                .put("model", "gpt-4o-mini")
+                .put("temperature", 0.1)
+                .put("max_tokens", 220)
+                .put("response_format", JSONObject().put("type", "json_object"))
+                .put("messages", JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", sysPrompt))
+                    .put(JSONObject().put("role", "user").put("content", contentArr)))
+
+            val req = Request.Builder()
+                .url("https://api.openai.com/v1/chat/completions")
+                .addHeader("Authorization", "Bearer $apiKey")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            http.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) return JSONObject().put("action", "error").put("reason", "OpenAI HTTP ${resp.code}")
+                val txt = JSONObject(bodyStr)
+                    .optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("message")?.optString("content", "").orEmpty()
+                return extractJsonObject(txt)
+            }
+        } catch (t: Throwable) {
+            return JSONObject().put("action", "error").put("reason", "OpenAI error: ${t.message?.take(40)}")
+        }
+    }
+
+    private fun extractJsonObject(raw: String): JSONObject? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return try { JSONObject(raw.substring(start, end + 1)) } catch (_: Throwable) { null }
     }
 }
