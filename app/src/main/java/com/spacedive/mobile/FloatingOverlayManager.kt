@@ -377,7 +377,7 @@ class FloatingOverlayManager(
             override fun onError(error: Int) {
                 isListening = false
                 updateRingColor()
-                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_AUDIO) 2200L else 600L
+                val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_AUDIO) 2500L else 1200L
                 if (Prefs.isHandsFree(service)) scheduleHandsFreeRestart(backoff)
             }
             override fun onResults(results: Bundle?) {
@@ -417,7 +417,7 @@ class FloatingOverlayManager(
         }
 
         if (forceDirect || now <= directUntilMs || agent.isBusy()) {
-            directUntilMs = 0L
+            directUntilMs = now + 25000L
             setStatus("Heard: $spoken")
             agent.submitUserPrompt(spoken)
             return
@@ -425,21 +425,26 @@ class FloatingOverlayManager(
 
         val wake = Prefs.getWakeWord(service).trim().lowercase()
         if (wake.isEmpty()) {
+            directUntilMs = now + 25000L
             setStatus("Heard: $spoken")
             agent.submitUserPrompt(spoken)
             return
         }
 
-        val aliases = listOf(wake, "space dive", "spacedive", "hey space", "hey spacedive", "స్పేస్ డైవ్")
+        val aliases = listOf(
+            wake, "spacedive", "space dive", "space drive", "space type",
+            "space live", "space die", "space time", "hey space", "hi space",
+            "ok space", "space", "స్పేస్ డైవ్", "స్పేస్"
+        )
         for (a in aliases) {
             if (a.isNotEmpty() && lower.contains(a)) {
                 val idx = lower.indexOf(a) + a.length
                 val cmd = spoken.substring(idx).trim(' ', ',', '.', '!', '?')
+                directUntilMs = now + 25000L
                 if (cmd.isNotEmpty()) {
                     setStatus("Heard: $cmd")
                     agent.submitUserPrompt(cmd)
                 } else {
-                    directUntilMs = now + 10000L
                     setStatus("Listening...")
                     speak("Yes?")
                 }
