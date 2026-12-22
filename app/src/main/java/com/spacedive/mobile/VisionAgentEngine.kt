@@ -142,7 +142,7 @@ Rules:
             "scroll down" -> { service.performSwipe(500.0, 780.0, 500.0, 220.0); service.updateStatus("Scrolled down"); return true }
             "scroll up" -> { service.performSwipe(500.0, 220.0, 500.0, 780.0); service.updateStatus("Scrolled up"); return true }
         }
-        val m = Regex("^(?:open|launch|start)\s+([a-z0-9 ._-]+)$").find(g)
+        val m = Regex("^(?:open|launch|start)\\s+([a-z0-9 ._-]+)$").find(g)
         if (m != null && !g.contains(" and ") && !g.contains(" to ")) {
             val res = service.openAppByName(m.groupValues[1])
             service.updateStatus(res)
@@ -154,7 +154,7 @@ Rules:
     private fun isRisky(plan: JSONObject): Boolean {
         if (plan.optBoolean("requires_confirmation", false)) return true
         val blob = "${plan.optString("thought")} ${plan.optString("message")} ${plan.optString("text")}".lowercase()
-        return riskyKeywords.any { Regex("\b$it\b").containsMatchIn(blob) }
+        return riskyKeywords.any { Regex("\\b$it\\b").containsMatchIn(blob) }
     }
 
     private suspend fun awaitConfirmation(reason: String, detail: String): Boolean =
@@ -181,11 +181,8 @@ Rules:
             val rules = Prefs.getCustomInstructions(service)
             if (rules.isNotBlank()) appendLine("CUSTOM RULES: $rules")
             if (steers.isNotEmpty()) appendLine("LIVE STEERING: ${steers.takeLast(3).joinToString(" | ")}")
-            if (history.isNotEmpty()) appendLine("DONE:
-${history.takeLast(5).joinToString("
-")}")
-            if (uiTree.isNotBlank()) appendLine("UI NODES:
-$uiTree")
+            if (history.isNotEmpty()) appendLine("DONE:\n${history.takeLast(5).joinToString("\n")}")
+            if (uiTree.isNotBlank()) appendLine("UI NODES:\n$uiTree")
         }
 
         val provider = Prefs.getProvider(service)

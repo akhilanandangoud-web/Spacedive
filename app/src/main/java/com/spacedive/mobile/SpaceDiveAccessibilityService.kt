@@ -183,8 +183,7 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
             }
         }
         walk(root)
-        return lines.joinToString("
-")
+        return lines.joinToString("\n")
     }
 
     suspend fun performTap(nx: Double, ny: Double, durationMs: Long = 60L): String {

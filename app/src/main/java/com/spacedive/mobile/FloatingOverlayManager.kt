@@ -180,9 +180,7 @@ class FloatingOverlayManager(
                 setTextColor(Color.parseColor("#FBBF24"))
             })
             box.addView(TextView(service).apply {
-                text = "$reason
-
-$detail"
+                text = "$reason\n\n$detail"
                 textSize = 14f
                 setTextColor(Color.WHITE)
                 setPadding(0, 16, 0, 24)
