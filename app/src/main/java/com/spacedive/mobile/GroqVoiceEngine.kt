@@ -14,6 +14,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 
@@ -68,13 +69,18 @@ class GroqVoiceEngine(
 
         val readBuf = ByteArray(minBuf)
         val speechOut = ByteArrayOutputStream()
-        var noiseFloor = 160.0; var speaking = false; var silentMs = 0L; var speechStartMs = 0L; var zeroChunks = 0
+        val preRoll = ArrayDeque<ByteArray>()
+        var preRollBytes = 0
+        val maxPreRollBytes = SAMPLE_RATE * 2 / 2
+
+        var noiseFloor = 140.0; var speaking = false; var silentMs = 0L; var speechStartMs = 0L; var zeroChunks = 0
 
         try {
             recorder.startRecording()
             while (running) {
                 if (isSpeakerActive() || isBusy() || isMediaOrCallPlaying()) {
                     if (speaking) { speaking = false; speechOut.reset(); onHearing(false) }
+                    preRoll.clear(); preRollBytes = 0
                     Thread.sleep(140); continue
                 }
                 val n = recorder.read(readBuf, 0, readBuf.size)
@@ -83,32 +89,40 @@ class GroqVoiceEngine(
                 val rms = computeRms(readBuf, n)
                 if (rms < 1.0) {
                     zeroChunks++
-                    if (zeroChunks == 60) onBubble("Mic muted by HyperOS — allow Mic Always")
+                    if (zeroChunks == 60) onBubble("Mic muted by HyperOS")
                     continue
                 } else zeroChunks = 0
 
-                val threshold = (noiseFloor * 1.9).coerceIn(220.0, 1100.0)
+                val threshold = (noiseFloor * 1.85).coerceIn(190.0, 580.0)
                 val chunkMs = (n * 1000L) / (SAMPLE_RATE * 2L)
 
                 if (rms > threshold) {
                     if (!speaking) {
                         speaking = true; speechOut.reset()
+                        while (preRoll.isNotEmpty()) speechOut.write(preRoll.removeFirst())
+                        preRollBytes = 0
                         speechStartMs = System.currentTimeMillis(); silentMs = 0L; onHearing(true)
                     }
                     speechOut.write(readBuf, 0, n); silentMs = 0L
-                    if (System.currentTimeMillis() - speechStartMs > 7500L) {
+                    if (System.currentTimeMillis() - speechStartMs > 8000L) {
                         val pcm = speechOut.toByteArray()
                         speaking = false; speechOut.reset(); onHearing(false); handleUtterance(pcm)
                     }
                 } else {
                     if (speaking) {
                         speechOut.write(readBuf, 0, n); silentMs += chunkMs
-                        if (silentMs >= 650L) {
+                        if (silentMs >= 750L) {
                             val pcm = speechOut.toByteArray()
                             speaking = false; speechOut.reset(); onHearing(false)
                             if (pcm.size > SAMPLE_RATE / 2) handleUtterance(pcm)
                         }
-                    } else noiseFloor = noiseFloor * 0.93 + rms * 0.07
+                    } else {
+                        preRoll.addLast(readBuf.copyOf(n)); preRollBytes += n
+                        while (preRollBytes > maxPreRollBytes && preRoll.isNotEmpty()) {
+                            preRollBytes -= preRoll.removeFirst().size
+                        }
+                        noiseFloor = (noiseFloor * 0.93 + rms * 0.07).coerceAtMost(350.0)
+                    }
                 }
             }
         } catch (_: InterruptedException) {
@@ -136,7 +150,8 @@ class GroqVoiceEngine(
         if (!text.isNullOrBlank()) {
             val clean = text.trim()
             val low = clean.lowercase().trim('.', '!', '?', ' ')
-            if (low == "thank you" || low == "thanks for watching" || low == "you" || low.length < 2) return
+            val junk = setOf("thank you", "thanks for watching", "you", "bye", "amen", "okay", "ok", "yes", "yeah", "hmm")
+            if (low in junk || low.length < 3) return
             onTranscript(clean)
         }
     }
@@ -172,6 +187,7 @@ class GroqVoiceEngine(
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("model", "whisper-large-v3-turbo")
                 .addFormDataPart("language", "en")
+                .addFormDataPart("prompt", "Open camera, open YouTube, open Instagram, search, play, flip camera, go back, go home.")
                 .addFormDataPart("response_format", "json")
                 .addFormDataPart("file", "speech.wav", wav.toRequestBody("audio/wav".toMediaType()))
                 .build()

@@ -63,18 +63,20 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
         currentTaskJob = serviceScope.launch {
             isExecuting = true
             try {
-                val engine = VisionAgentEngine(this@SpaceDiveAccessibilityService)
-                if (engine.isWebQuestion(cmd)) {
-                    overlay.showCursorWithBubble("Searching…", autoHideBubbleMs = 4000L)
-                    val answer = engine.answerWebQuestion(cmd)
-                    overlay.showCursorWithBubble(answer, autoHideBubbleMs = 5500L)
-                    speaker?.speak(answer)
+                withTimeoutOrNull(28000L) {
+                    val engine = VisionAgentEngine(this@SpaceDiveAccessibilityService)
+                    if (engine.isWebQuestion(cmd)) {
+                        overlay.showCursorWithBubble("Searching…", autoHideBubbleMs = 4000L)
+                        val answer = engine.answerWebQuestion(cmd)
+                        overlay.showCursorWithBubble(answer, autoHideBubbleMs = 5500L)
+                        speaker?.speak(answer)
+                        sessionHistory.add(cmd)
+                        return@withTimeoutOrNull
+                    }
+                    if (tryFastLocalCommand(cmd)) { sessionHistory.add(cmd); return@withTimeoutOrNull }
+                    runVisionLoop(cmd, engine, speaker)
                     sessionHistory.add(cmd)
-                    return@launch
                 }
-                if (tryFastLocalCommand(cmd)) { sessionHistory.add(cmd); return@launch }
-                runVisionLoop(cmd, engine, speaker)
-                sessionHistory.add(cmd)
             } finally {
                 isExecuting = false
                 if (VoiceSessionController.isRunning) overlay.showCursorIdle()
@@ -100,20 +102,40 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
                 performCursorDrag(cx, dm.heightPixels * 0.28f, cx, dm.heightPixels * 0.75f, 340L); return true
             }
         }
+
+        val openAndSearch = Regex("""open\s+(?:the\s+)?([a-zA-Z0-9 ]+?)\s+and\s+(?:search|find|play)\s+(?:for\s+)?(.+)""").find(lower)
+        if (openAndSearch != null) {
+            val appName = openAndSearch.groupValues[1].trim()
+            val query = openAndSearch.groupValues[2].trim()
+            if (tapVisibleIconByName(appName) || launchAppByName(appName)) {
+                delay(2000)
+                if (quickLocalSearch(query)) return true
+            }
+            return false
+        }
+
+        val searchOnApp = Regex("""(?:search|find|play)\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+([a-zA-Z0-9 ]+)""").find(lower)
+        if (searchOnApp != null) {
+            val query = searchOnApp.groupValues[1].trim()
+            val appName = searchOnApp.groupValues[2].trim()
+            if (tapVisibleIconByName(appName) || launchAppByName(appName)) {
+                delay(2000)
+                if (quickLocalSearch(query)) return true
+            }
+            return false
+        }
+
+        val searchHere = Regex("""^(?:search|find)\s+(?:for\s+)?(.+)$""").find(lower)
+        if (searchHere != null) {
+            if (quickLocalSearch(searchHere.groupValues[1].trim())) return true
+            return false
+        }
+
         val openMatch = Regex("""^(?:please\s+)?open\s+(?:the\s+)?([a-zA-Z0-9 ]+)$""").find(lower)
         if (openMatch != null && !lower.contains(" and ")) {
             val appName = openMatch.groupValues[1].trim()
             if (tapVisibleIconByName(appName)) return true
             if (launchAppByName(appName)) return true
-        }
-        val m = Regex("""(?:search|find|play)\s+(.+?)\s+(?:on|in)\s+([a-zA-Z0-9 ]+)""").find(lower)
-        if (m != null) {
-            val appName = m.groupValues[2].trim()
-            if (tapVisibleIconByName(appName) || launchAppByName(appName)) {
-                delay(1500)
-                if (quickLocalSearch(m.groupValues[1].trim())) return true
-            }
-            return false
         }
         return false
     }
@@ -133,26 +155,43 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun quickLocalSearch(query: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val searchNode = findNode(root) { node ->
-            val desc = (node.contentDescription?.toString() ?: "").lowercase()
-            val txt = (node.text?.toString() ?: "").lowercase()
-            val id = (node.viewIdResourceName ?: "").lowercase()
-            val isMic = desc.contains("voice") || desc.contains("mic") || id.contains("voice") || id.contains("mic")
-            !isMic && (desc.contains("search") || txt.contains("search") || id.contains("search"))
-        } ?: return false
-        val rect = Rect(); searchNode.getBoundsInScreen(rect)
-        if (rect.width() <= 0 || rect.height() <= 0) return false
-        performCursorTap(rect.exactCenterX(), rect.exactCenterY()); delay(550)
+        val root1 = rootInActiveWindow ?: return false
+        var edit = findNode(root1) { it.isEditable || (it.className?.toString()?.contains("EditText") == true) }
 
-        val root2 = rootInActiveWindow ?: return false
-        val edit = findNode(root2) { it.isEditable || (it.className?.toString()?.contains("EditText") == true) } ?: return false
+        if (edit == null) {
+            val searchNode = findNode(root1) { node ->
+                val desc = (node.contentDescription?.toString() ?: "").lowercase()
+                val txt = (node.text?.toString() ?: "").lowercase()
+                val id = (node.viewIdResourceName ?: "").lowercase()
+                val isMic = desc.contains("voice") || desc.contains("mic") || id.contains("voice") || id.contains("mic")
+                !isMic && (desc == "search" || desc.contains("search") || txt.contains("search") || id.contains("menu_search") || id.contains("search_button"))
+            } ?: return false
+            val rect = Rect(); searchNode.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) return false
+            performCursorTap(rect.exactCenterX(), rect.exactCenterY())
+            delay(750)
+            val root2 = rootInActiveWindow ?: return false
+            edit = findNode(root2) { it.isEditable || (it.className?.toString()?.contains("EditText") == true) } ?: return false
+        }
+
         val er = Rect(); edit.getBoundsInScreen(er)
-        performCursorTap(er.exactCenterX(), er.exactCenterY()); delay(220)
+        performCursorTap(er.exactCenterX(), er.exactCenterY())
+        delay(250)
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query) }
-        edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args); delay(250)
+        edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        delay(450)
+
+        var entered = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            edit.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            entered = edit.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        delay(450)
+
+        val root3 = rootInActiveWindow
+        val stillEditing = root3 != null && findNode(root3) { it.isEditable && it.isFocused } != null
+        if (!entered || stillEditing) {
+            val dm = resources.displayMetrics
+            performCursorTap(dm.widthPixels * 0.91f, dm.heightPixels * 0.93f)
         }
         return true
     }
@@ -190,14 +229,19 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun typeIntoFocusedField(text: String) {
+    private suspend fun typeIntoFocusedField(text: String) {
         val root = rootInActiveWindow ?: return
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findNode(root) { it.isEditable || (it.className?.toString()?.contains("EditText") == true) } ?: return
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
         focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        delay(350)
+        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        } else false
+        if (!ok) {
+            val dm = resources.displayMetrics
+            performCursorTap(dm.widthPixels * 0.91f, dm.heightPixels * 0.93f)
         }
     }
 

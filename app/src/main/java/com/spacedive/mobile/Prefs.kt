@@ -20,7 +20,7 @@ object Prefs {
     fun isDirectListen(ctx: Context): Boolean = sp(ctx).getBoolean("direct_listen", true)
     fun setDirectListen(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("direct_listen", v).apply()
 
-    fun isYoutubeShield(ctx: Context): Boolean = sp(ctx).getBoolean("yt_shield", true)
+    fun isYoutubeShield(ctx: Context): Boolean = sp(ctx).getBoolean("yt_shield", false)
     fun setYoutubeShield(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("yt_shield", v).apply()
 
     fun isVoiceMatch(ctx: Context): Boolean = sp(ctx).getBoolean("voice_match", false)
