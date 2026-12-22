@@ -6,45 +6,35 @@ object Prefs {
     private const val NAME = "spacedive_prefs"
     private fun sp(ctx: Context) = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
-    fun getGroqApiKey(ctx: Context): String = sp(ctx).getString("groq_api_key", "") ?: ""
-    fun setGroqApiKey(ctx: Context, key: String) { sp(ctx).edit().putString("groq_api_key", key.trim()).apply() }
-
-    fun getApiKey(ctx: Context): String = sp(ctx).getString("api_key", "") ?: ""
-    fun setApiKey(ctx: Context, key: String) { sp(ctx).edit().putString("api_key", key.trim()).apply() }
-
     fun getProvider(ctx: Context): String = sp(ctx).getString("provider", "groq") ?: "groq"
-    fun setProvider(ctx: Context, provider: String) { sp(ctx).edit().putString("provider", provider).apply() }
+    fun setProvider(ctx: Context, v: String) = sp(ctx).edit().putString("provider", v).apply()
 
-    fun isGroqVoiceEnabled(ctx: Context): Boolean = sp(ctx).getBoolean("groq_voice_enabled", true)
-    fun setGroqVoiceEnabled(ctx: Context, enabled: Boolean) { sp(ctx).edit().putBoolean("groq_voice_enabled", enabled).apply() }
+    fun getGroqKey(ctx: Context): String = sp(ctx).getString("groq_key", "")?.trim() ?: ""
+    fun setGroqKey(ctx: Context, v: String) = sp(ctx).edit().putString("groq_key", v.trim()).apply()
 
-    fun getSpeed(ctx: Context): String = sp(ctx).getString("speed", "fast") ?: "fast"
-    fun setSpeed(ctx: Context, speed: String) { sp(ctx).edit().putString("speed", speed).apply() }
+    fun getGeminiKey(ctx: Context): String = sp(ctx).getString("gemini_key", "")?.trim() ?: ""
+    fun setGeminiKey(ctx: Context, v: String) = sp(ctx).edit().putString("gemini_key", v.trim()).apply()
 
-    fun getVoiceLang(ctx: Context): String = sp(ctx).getString("voice_lang", "en-IN") ?: "en-IN"
-    fun setVoiceLang(ctx: Context, lang: String) { sp(ctx).edit().putString("voice_lang", lang).apply() }
+    fun hasAnyKey(ctx: Context): Boolean = getGroqKey(ctx).isNotBlank() || getGeminiKey(ctx).isNotBlank()
 
-    fun getCustomInstructions(ctx: Context): String = sp(ctx).getString("custom_instructions", "") ?: ""
-    fun setCustomInstructions(ctx: Context, text: String) { sp(ctx).edit().putString("custom_instructions", text.trim()).apply() }
+    fun isDirectListen(ctx: Context): Boolean = sp(ctx).getBoolean("direct_listen", true)
+    fun setDirectListen(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("direct_listen", v).apply()
 
-    fun getTtsVoiceName(ctx: Context): String = sp(ctx).getString("tts_voice_name", "") ?: ""
-    fun setTtsVoiceName(ctx: Context, name: String) { sp(ctx).edit().putString("tts_voice_name", name).apply() }
+    fun isYoutubeShield(ctx: Context): Boolean = sp(ctx).getBoolean("yt_shield", true)
+    fun setYoutubeShield(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("yt_shield", v).apply()
 
-    fun getVoicePreset(ctx: Context): String = sp(ctx).getString("voice_preset", "Normal") ?: "Normal"
-    fun setVoicePreset(ctx: Context, preset: String) { sp(ctx).edit().putString("voice_preset", preset).apply() }
+    fun isVoiceMatch(ctx: Context): Boolean = sp(ctx).getBoolean("voice_match", false)
+    fun setVoiceMatch(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("voice_match", v).apply()
 
-    fun isHandsFreeEnabled(ctx: Context): Boolean = sp(ctx).getBoolean("hands_free", true)
-    fun setHandsFreeEnabled(ctx: Context, enabled: Boolean) { sp(ctx).edit().putBoolean("hands_free", enabled).apply() }
+    fun isSpokenReplies(ctx: Context): Boolean = sp(ctx).getBoolean("spoken_replies", true)
+    fun setSpokenReplies(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean("spoken_replies", v).apply()
 
-    fun getWakeWord(ctx: Context): String = sp(ctx).getString("wake_word", "spacedive") ?: "spacedive"
-    fun setWakeWord(ctx: Context, word: String) { sp(ctx).edit().putString("wake_word", word.trim().lowercase()).apply() }
+    fun getVoiceName(ctx: Context): String = sp(ctx).getString("voice_name", "") ?: ""
+    fun setVoiceName(ctx: Context, v: String) = sp(ctx).edit().putString("voice_name", v).apply()
 
-    fun isIgnoreMediaAudio(ctx: Context): Boolean = sp(ctx).getBoolean("ignore_media_audio", true)
-    fun setIgnoreMediaAudio(ctx: Context, enabled: Boolean) { sp(ctx).edit().putBoolean("ignore_media_audio", enabled).apply() }
-
-    fun isVoiceMatchEnabled(ctx: Context): Boolean = sp(ctx).getBoolean("voice_match_enabled", false)
-    fun setVoiceMatchEnabled(ctx: Context, enabled: Boolean) { sp(ctx).edit().putBoolean("voice_match_enabled", enabled).apply() }
+    fun getTonePreset(ctx: Context): String = sp(ctx).getString("tone_preset", "Normal") ?: "Normal"
+    fun setTonePreset(ctx: Context, v: String) = sp(ctx).edit().putString("tone_preset", v).apply()
 
     fun getVoicePrint(ctx: Context): String = sp(ctx).getString("voice_print", "") ?: ""
-    fun setVoicePrint(ctx: Context, data: String) { sp(ctx).edit().putString("voice_print", data).apply() }
+    fun setVoicePrint(ctx: Context, v: String) = sp(ctx).edit().putString("voice_print", v).apply()
 }

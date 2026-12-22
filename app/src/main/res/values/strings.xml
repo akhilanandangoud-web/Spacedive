@@ -1,4 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">SpaceDive</string>
-    <string name="accessibility_service_description">Lets SpaceDive see your screen, open any app, tap, swipe, type, and guide you by voice on mobile data or Wi-Fi—no ADB required.</string>
+    <string name="accessibility_service_description">SpaceDive Control: lets SpaceDive see the screen, glide its cursor, tap, drag, and type hands-free.</string>
 </resources>
