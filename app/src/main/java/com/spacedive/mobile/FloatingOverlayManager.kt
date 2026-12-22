@@ -52,12 +52,12 @@ class FloatingOverlayManager(
 
     private var pulseAnim: ObjectAnimator? = null
     private var isExpanded = false
-    private var isWorking = false
-    private var isListening = false
-    private var singleShotListen = false
+    @Volatile private var isWorking = false
+    @Volatile private var isListening = false
+    @Volatile private var singleShotListen = false
+    @Volatile private var groqLoopRunning = false
+    private var groqLoopThread: Thread? = null
     private var speechRecognizer: SpeechRecognizer? = null
-    private var voiceGateThread: Thread? = null
-    @Volatile private var voiceGateRunning = false
     private var lastHeardPartial = ""
 
     private val COLOR_GREEN = Color.parseColor("#00FF9D")
@@ -75,9 +75,8 @@ class FloatingOverlayManager(
                 val handsFree = Prefs.isHandsFreeEnabled(context)
                 if (handsFree && !isWorking && !singleShotListen) {
                     if (isMediaOrCallBlocking()) {
-                        if (isListening) stopSpeechInternal()
                         setIndicatorState(State.PAUSED)
-                    } else if (!isListening && !voiceGateRunning) {
+                    } else if (!isListening && !groqLoopRunning) {
                         scheduleHandsFreeRestart(150L)
                     }
                 } else if (!handsFree && !isWorking && !singleShotListen) {
@@ -93,6 +92,14 @@ class FloatingOverlayManager(
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics
     ).toInt()
+
+    private fun hasGroqKey(): Boolean {
+        val k = Prefs.getGroqApiKey(context)
+        if (k.isNotBlank()) return true
+        return Prefs.getApiKey(context).startsWith("gsk_")
+    }
+
+    private fun useGroqVoice(): Boolean = Prefs.isGroqVoiceEnabled(context) && hasGroqKey()
 
     private fun isMediaOrCallBlocking(): Boolean {
         val mode = audioManager.mode
@@ -121,8 +128,7 @@ class FloatingOverlayManager(
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
         val dot = View(context).apply {
@@ -140,14 +146,13 @@ class FloatingOverlayManager(
         val caption = TextView(context).apply {
             setTextColor(Color.parseColor("#E6FFF6"))
             textSize = 11.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.START
-            setPadding(dp(12), dp(4), dp(12), dp(4))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(12), dp(5), dp(12), dp(5))
             background = pillDrawable(Color.parseColor("#EE081018"), COLOR_GREEN, dp(1), dp(14))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(4) }
         }
         liveCaptionPill = caption
@@ -177,8 +182,7 @@ class FloatingOverlayManager(
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(3), dp(3), dp(3), dp(3))
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
         val expDot = View(context).apply {
@@ -228,10 +232,10 @@ class FloatingOverlayManager(
         topRow.addView(stopBtn)
 
         val st = TextView(context).apply {
-            text = "SpaceDive v3.0 Ready"
+            text = if (useGroqVoice()) "SpaceDive v3.1 • Groq Whisper Ready" else "SpaceDive v3.1 Ready"
             setTextColor(Color.parseColor("#A5C4D4"))
             textSize = 11.5f
-            maxLines = 2
+            maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(8), dp(4), dp(8), dp(0))
         }
@@ -329,16 +333,9 @@ class FloatingOverlayManager(
     }
 
     private fun attachDragAndTap(target: View, params: WindowManager.LayoutParams) {
-        var downX = 0f
-        var downY = 0f
-        var startX = 0
-        var startY = 0
-        var moved = false
-        var longPressed = false
-        val lpRunnable = Runnable {
-            longPressed = true
-            toggleHandsFree()
-        }
+        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
+        var moved = false; var longPressed = false
+        val lpRunnable = Runnable { longPressed = true; toggleHandsFree() }
         target.setOnTouchListener { _, ev ->
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -349,8 +346,7 @@ class FloatingOverlayManager(
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (ev.rawX - downX).toInt()
-                    val dy = (ev.rawY - downY).toInt()
+                    val dx = (ev.rawX - downX).toInt(); val dy = (ev.rawY - downY).toInt()
                     if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
                         moved = true
                         mainHandler.removeCallbacks(lpRunnable)
@@ -392,19 +388,17 @@ class FloatingOverlayManager(
             showLiveCaption("Hands-Free ON", COLOR_GREEN, 1600L)
             scheduleHandsFreeRestart(200L)
         } else {
-            stopVoiceGate()
-            stopSpeechInternal()
+            stopAllListening()
             setIndicatorState(State.PAUSED)
             showLiveCaption("Hands-Free OFF", COLOR_RED, 1600L)
         }
     }
 
     fun refreshHandsFreeState() {
+        stopAllListening()
         if (Prefs.isHandsFreeEnabled(context) && !isWorking) {
             scheduleHandsFreeRestart(200L)
         } else if (!Prefs.isHandsFreeEnabled(context)) {
-            stopVoiceGate()
-            stopSpeechInternal()
             setIndicatorState(State.PAUSED)
         }
     }
@@ -412,15 +406,11 @@ class FloatingOverlayManager(
     fun setWorking(working: Boolean) {
         isWorking = working
         if (working) {
-            stopVoiceGate()
-            stopSpeechInternal()
+            stopAllListening()
             setIndicatorState(State.WORKING)
         } else {
-            if (Prefs.isHandsFreeEnabled(context)) {
-                scheduleHandsFreeRestart(350L)
-            } else {
-                setIndicatorState(State.PAUSED)
-            }
+            if (Prefs.isHandsFreeEnabled(context)) scheduleHandsFreeRestart(350L)
+            else setIndicatorState(State.PAUSED)
         }
     }
 
@@ -429,11 +419,11 @@ class FloatingOverlayManager(
             statusText?.text = text
             if (!isExpanded && text.isNotBlank()) {
                 val col = when {
-                    text.startsWith("Error", true) || text.contains("timeout", true) -> COLOR_RED
+                    text.startsWith("Error", true) || text.contains("timeout", true) || text.contains("busy", true) -> COLOR_RED
                     isWorking -> COLOR_CYAN
                     else -> COLOR_GREEN
                 }
-                showLiveCaption(text, col, 2400L)
+                showLiveCaption(text, col, 3200L)
             }
         }
     }
@@ -455,9 +445,19 @@ class FloatingOverlayManager(
 
     fun startSingleShotListening() {
         singleShotListen = true
-        stopVoiceGate()
-        stopSpeechInternal()
-        mainHandler.post { beginRecognizer(singleShot = true) }
+        stopAllListening()
+        if (useGroqVoice()) {
+            startGroqSingleShot()
+        } else {
+            mainHandler.post { beginAndroidRecognizer(singleShot = true) }
+        }
+    }
+
+    private fun stopAllListening() {
+        groqLoopRunning = false
+        try { groqLoopThread?.interrupt() } catch (_: Throwable) {}
+        groqLoopThread = null
+        stopAndroidSpeechInternal()
     }
 
     private fun scheduleHandsFreeRestart(delayMs: Long) {
@@ -467,49 +467,107 @@ class FloatingOverlayManager(
                 setIndicatorState(State.PAUSED)
                 return@postDelayed
             }
-            if (Prefs.isVoiceMatchEnabled(context) && VoicePrintMatcher.hasEnrollment(context)) {
-                startVoiceGate()
+            if (useGroqVoice()) {
+                startGroqHandsFreeLoop()
             } else {
-                beginRecognizer(singleShot = false)
+                beginAndroidRecognizer(singleShot = false)
             }
         }, delayMs)
     }
 
-    private fun startVoiceGate() {
-        if (voiceGateRunning || isListening || isWorking) return
-        voiceGateRunning = true
+    private fun startGroqSingleShot() {
         setIndicatorState(State.LISTENING)
-        voiceGateThread = thread(start = true, name = "SpaceDiveVoiceGate") {
-            while (voiceGateRunning && !isWorking && Prefs.isHandsFreeEnabled(context)) {
+        showLiveCaption("🎙 Speak now (Groq)...", COLOR_GREEN, 0L)
+        thread(start = true, name = "GroqSingleShot") {
+            try {
+                val pcm = GroqVoiceEngine.recordUtterance(
+                    shouldStop = { isWorking || rootView == null },
+                    isBlocked = { false },
+                    maxWaitForSpeechMs = 6000L,
+                    maxUtteranceMs = 7000L,
+                    onHearingSpeech = { showLiveCaption("🎙 Hearing you...", COLOR_GREEN, 0L) }
+                )
+                singleShotListen = false
+                if (pcm == null) {
+                    showLiveCaption("No speech heard", COLOR_RED, 1400L)
+                    if (Prefs.isHandsFreeEnabled(context) && !isWorking) scheduleHandsFreeRestart(300L)
+                    else setIndicatorState(State.PAUSED)
+                    return@thread
+                }
+                showLiveCaption("⚡ Transcribing...", COLOR_CYAN, 0L)
+                val (text, err) = GroqVoiceEngine.transcribeWithGroq(context, pcm)
+                if (!err.isNullOrBlank() || text.isNullOrBlank()) {
+                    showLiveCaption(err ?: "Didn't catch that", COLOR_RED, 2000L)
+                    if (Prefs.isHandsFreeEnabled(context) && !isWorking) scheduleHandsFreeRestart(300L)
+                    else setIndicatorState(State.PAUSED)
+                    return@thread
+                }
+                mainHandler.post {
+                    if (isExpanded) commandInput?.setText(text)
+                    handleRecognizedText(text, singleShot = true)
+                }
+            } catch (_: Throwable) {
+                singleShotListen = false
+            }
+        }
+    }
+
+    private fun startGroqHandsFreeLoop() {
+        if (groqLoopRunning || isWorking || singleShotListen) return
+        groqLoopRunning = true
+        setIndicatorState(State.LISTENING)
+        groqLoopThread = thread(start = true, name = "GroqHandsFreeLoop") {
+            while (groqLoopRunning && !isWorking && !singleShotListen && Prefs.isHandsFreeEnabled(context)) {
                 if (isMediaOrCallBlocking()) {
                     setIndicatorState(State.PAUSED)
                     try { Thread.sleep(600L) } catch (_: Throwable) { break }
                     continue
                 }
                 setIndicatorState(State.LISTENING)
-                val sample = VoicePrintMatcher.captureVector(800)
-                if (sample == null) {
-                    try { Thread.sleep(300L) } catch (_: Throwable) { break }
+                val pcm = GroqVoiceEngine.recordUtterance(
+                    shouldStop = { !groqLoopRunning || isWorking || singleShotListen || rootView == null },
+                    isBlocked = { isMediaOrCallBlocking() },
+                    maxWaitForSpeechMs = 8000L,
+                    maxUtteranceMs = 5500L,
+                    onHearingSpeech = { showLiveCaption("🎙 Listening...", COLOR_GREEN, 2000L) }
+                ) ?: continue
+
+                if (!VoicePrintMatcher.matchesEnrolledPcm(context, pcm)) {
+                    showLiveCaption("Ignored other voice", COLOR_RED, 1100L)
                     continue
                 }
-                val (vec, rms) = sample
-                if (rms > 180.0 && VoicePrintMatcher.similarityWithEnrolled(context, vec) >= 0.58f) {
-                    voiceGateRunning = false
-                    mainHandler.post { beginRecognizer(singleShot = false) }
-                    return@thread
+
+                showLiveCaption("⚡ Groq Whisper...", COLOR_CYAN, 2000L)
+                val (text, err) = GroqVoiceEngine.transcribeWithGroq(context, pcm)
+                if (!err.isNullOrBlank()) {
+                    showLiveCaption(err, COLOR_RED, 2000L)
+                    try { Thread.sleep(800L) } catch (_: Throwable) { break }
+                    continue
+                }
+                val clean = text?.trim().orEmpty()
+                if (clean.isNotEmpty()) {
+                    showLiveCaption("🎙 $clean", COLOR_GREEN, 2200L)
+                    val cmd = extractWakeCommand(clean)
+                    if (cmd != null) {
+                        groqLoopRunning = false
+                        mainHandler.post {
+                            if (cmd.isBlank()) {
+                                showLiveCaption("Yes? Speak command...", COLOR_GREEN, 2000L)
+                                startSingleShotListening()
+                            } else {
+                                showLiveCaption("⚡ $cmd", COLOR_CYAN, 2000L)
+                                onRunCommand(cmd)
+                            }
+                        }
+                        return@thread
+                    }
                 }
             }
-            voiceGateRunning = false
+            groqLoopRunning = false
         }
     }
 
-    private fun stopVoiceGate() {
-        voiceGateRunning = false
-        try { voiceGateThread?.interrupt() } catch (_: Throwable) {}
-        voiceGateThread = null
-    }
-
-    private fun stopSpeechInternal() {
+    private fun stopAndroidSpeechInternal() {
         isListening = false
         mainHandler.post {
             try {
@@ -521,7 +579,7 @@ class FloatingOverlayManager(
         }
     }
 
-    private fun beginRecognizer(singleShot: Boolean) {
+    private fun beginAndroidRecognizer(singleShot: Boolean) {
         if (rootView == null || isWorking) return
         if (!singleShot && isMediaOrCallBlocking()) {
             setIndicatorState(State.PAUSED)
@@ -540,8 +598,6 @@ class FloatingOverlayManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.getVoiceLang(context))
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
         }
 
         sr.setRecognitionListener(object : RecognitionListener {
@@ -581,19 +637,14 @@ class FloatingOverlayManager(
                     handleRecognizedText(lastHeardPartial, wasSingle)
                     return
                 }
-                if (Prefs.isHandsFreeEnabled(context) && !isWorking) {
-                    scheduleHandsFreeRestart(500L)
-                } else {
-                    setIndicatorState(State.PAUSED)
-                }
+                if (Prefs.isHandsFreeEnabled(context) && !isWorking) scheduleHandsFreeRestart(500L)
+                else setIndicatorState(State.PAUSED)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
 
-        try {
-            sr.startListening(intent)
-        } catch (_: Throwable) {
+        try { sr.startListening(intent) } catch (_: Throwable) {
             isListening = false
             setIndicatorState(State.PAUSED)
         }
@@ -643,7 +694,10 @@ class FloatingOverlayManager(
             }
         }
         if (Prefs.isVoiceMatchEnabled(context) && VoicePrintMatcher.hasEnrollment(context)) {
-            val directStarts = listOf("open ", "search ", "play ", "scroll ", "tap ", "click ", "go back", "go home", "stop")
+            val directStarts = listOf(
+                "open ", "search ", "play ", "scroll ", "tap ", "click ",
+                "go back", "go home", "stop", "what ", "who ", "when ", "where ", "how ", "weather ", "news "
+            )
             if (directStarts.any { lower.startsWith(it) }) return spoken
         }
         return null
@@ -674,8 +728,7 @@ class FloatingOverlayManager(
 
     fun hide() {
         mainHandler.removeCallbacksAndMessages(null)
-        stopVoiceGate()
-        stopSpeechInternal()
+        stopAllListening()
         pulseAnim?.cancel()
         rootView?.let { try { wm.removeView(it) } catch (_: Throwable) {} }
         rootView = null

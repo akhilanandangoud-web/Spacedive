@@ -32,6 +32,7 @@ import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var groqKeyInput: EditText
     private lateinit var apiKeyInput: EditText
     private lateinit var providerSpinner: Spinner
     private lateinit var speedSpinner: Spinner
@@ -40,6 +41,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var presetSpinner: Spinner
     private lateinit var wakeWordInput: EditText
     private lateinit var instructionsInput: EditText
+    private lateinit var groqVoiceCheck: CheckBox
     private lateinit var handsFreeCheck: CheckBox
     private lateinit var ignoreMediaCheck: CheckBox
     private lateinit var voiceMatchCheck: CheckBox
@@ -82,15 +84,15 @@ class MainActivity : AppCompatActivity() {
             setPadding(28, 0, 0, 0)
         }
         titleCol.addView(TextView(this).apply {
-            text = "SPACEDIVE v3.0"
+            text = "SPACEDIVE v3.1"
             setTextColor(Color.WHITE)
             textSize = 23f
             paint.isFakeBoldText = true
         })
         titleCol.addView(TextView(this).apply {
-            text = "Futuristic Zero-Error AI Agent"
+            text = "Groq Whisper Voice + Live Search + Vision"
             setTextColor(cyan)
-            textSize = 13f
+            textSize = 12.5f
         })
         header.addView(logo)
         header.addView(titleCol)
@@ -104,13 +106,24 @@ class MainActivity : AppCompatActivity() {
         root.addView(statusView)
 
         val aiCard = card(cardBg, cyan)
-        aiCard.addView(label("API Key (Gemini or OpenAI)"))
-        apiKeyInput = editBox("Paste API key", true).apply { setText(Prefs.getApiKey(this@MainActivity)) }
-        aiCard.addView(apiKeyInput)
+        aiCard.addView(label("Groq API Key (gsk_... for Whisper Voice + Web Search + Vision)"))
+        groqKeyInput = editBox("Paste gsk_... key from console.groq.com", true).apply {
+            setText(Prefs.getGroqApiKey(this@MainActivity))
+        }
+        aiCard.addView(groqKeyInput)
 
-        aiCard.addView(label("Vision Provider"))
-        providerSpinner = spinner(listOf("gemini", "openai"), Prefs.getProvider(this))
+        groqVoiceCheck = check("Use Groq Whisper AI for Voice Recognition", Prefs.isGroqVoiceEnabled(this))
+        aiCard.addView(groqVoiceCheck)
+
+        aiCard.addView(label("Vision Provider (Screen Control)"))
+        providerSpinner = spinner(listOf("groq", "gemini", "openai"), Prefs.getProvider(this))
         aiCard.addView(providerSpinner)
+
+        aiCard.addView(label("Optional Backup Key (Gemini / OpenAI)"))
+        apiKeyInput = editBox("Optional Gemini or OpenAI key", true).apply {
+            setText(Prefs.getApiKey(this@MainActivity))
+        }
+        aiCard.addView(apiKeyInput)
 
         aiCard.addView(label("Action Speed"))
         speedSpinner = spinner(listOf("fast", "balanced", "deliberate"), Prefs.getSpeed(this))
@@ -121,7 +134,9 @@ class MainActivity : AppCompatActivity() {
         aiCard.addView(langSpinner)
 
         aiCard.addView(label("Standing Instructions (e.g. respond in telugu)"))
-        instructionsInput = editBox("respond in telugu", false).apply { setText(Prefs.getCustomInstructions(this@MainActivity)) }
+        instructionsInput = editBox("respond in telugu", false).apply {
+            setText(Prefs.getCustomInstructions(this@MainActivity))
+        }
         aiCard.addView(instructionsInput)
         root.addView(aiCard)
 
@@ -183,7 +198,7 @@ class MainActivity : AppCompatActivity() {
             if (svc != null) {
                 svc.reloadVoiceSettings()
                 svc.showFloatingBar()
-                Toast.makeText(this, "SpaceDive v3.0 Active!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "SpaceDive v3.1 (Groq) Active!", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "Enable SpaceDive Accessibility Service first", Toast.LENGTH_LONG).show()
             }
@@ -263,10 +278,12 @@ class MainActivity : AppCompatActivity() {
             "Fast" -> { tts.setPitch(1.02f); tts.setSpeechRate(1.28f) }
             else -> { tts.setPitch(1.0f); tts.setSpeechRate(1.05f) }
         }
-        tts.speak("SpaceDive version three is online and ready.", TextToSpeech.QUEUE_FLUSH, null, "test")
+        tts.speak("SpaceDive Groq edition is online and ready.", TextToSpeech.QUEUE_FLUSH, null, "test")
     }
 
     private fun saveAll() {
+        Prefs.setGroqApiKey(this, groqKeyInput.text.toString())
+        Prefs.setGroqVoiceEnabled(this, groqVoiceCheck.isChecked)
         Prefs.setApiKey(this, apiKeyInput.text.toString())
         Prefs.setProvider(this, providerSpinner.selectedItem.toString())
         Prefs.setSpeed(this, speedSpinner.selectedItem.toString())

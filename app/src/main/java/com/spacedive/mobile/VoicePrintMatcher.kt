@@ -22,23 +22,16 @@ object VoicePrintMatcher {
     fun captureVector(durationMs: Int): Pair<FloatArray, Double>? {
         val totalSamples = (SAMPLE_RATE * durationMs) / 1000
         val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuf <= 0) return null
         val bufSize = max(minBuf * 2, totalSamples * 2)
         val recorder = try {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufSize
+                MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize
             )
-        } catch (_: Throwable) {
-            return null
-        }
+        } catch (_: Throwable) { return null }
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             try { recorder.release() } catch (_: Throwable) {}
             return null
@@ -62,6 +55,12 @@ object VoicePrintMatcher {
         return extractFeatures(pcm, read) to computeRms(pcm, read)
     }
 
+    fun matchesEnrolledPcm(ctx: Context, pcm: ShortArray): Boolean {
+        if (!Prefs.isVoiceMatchEnabled(ctx) || !hasEnrollment(ctx)) return true
+        val vec = extractFeatures(pcm, pcm.size)
+        return similarityWithEnrolled(ctx, vec) >= 0.56f
+    }
+
     fun enrollFromMic(ctx: Context, durationMs: Int = 3000): Pair<Boolean, String> {
         val res = captureVector(durationMs) ?: return false to "Mic unavailable"
         val (vec, rms) = res
@@ -78,9 +77,7 @@ object VoicePrintMatcher {
         if (raw.isBlank()) return 1f
         val parts = raw.split(",").mapNotNull { it.toFloatOrNull() }
         if (parts.size != candidate.size) return 1f
-        var dot = 0f
-        var na = 0f
-        var nb = 0f
+        var dot = 0f; var na = 0f; var nb = 0f
         for (i in candidate.indices) {
             dot += parts[i] * candidate[i]
             na += parts[i] * parts[i]
@@ -92,33 +89,23 @@ object VoicePrintMatcher {
 
     private fun computeRms(pcm: ShortArray, len: Int): Double {
         var sum = 0.0
-        for (i in 0 until len) {
-            val v = pcm[i].toDouble()
-            sum += v * v
-        }
+        for (i in 0 until len) { val v = pcm[i].toDouble(); sum += v * v }
         return sqrt(sum / max(1, len))
     }
 
-    private fun extractFeatures(pcm: ShortArray, len: Int): FloatArray {
-        val frameSize = 512
-        val hop = 256
+    fun extractFeatures(pcm: ShortArray, len: Int): FloatArray {
+        val frameSize = 512; val hop = 256
         val acc = FloatArray(BANDS.size + 1)
-        var frames = 0
-        var idx = 0
+        var frames = 0; var idx = 0
         while (idx + frameSize <= len) {
-            var frameEnergy = 0.0
-            var zcr = 0
+            var frameEnergy = 0.0; var zcr = 0
             for (i in 0 until frameSize) {
                 val s = pcm[idx + i].toDouble()
                 frameEnergy += s * s
-                if (i > 0 && ((pcm[idx + i] >= 0 && pcm[idx + i - 1] < 0) || (pcm[idx + i] < 0 && pcm[idx + i - 1] >= 0))) {
-                    zcr++
-                }
+                if (i > 0 && ((pcm[idx + i] >= 0 && pcm[idx + i - 1] < 0) || (pcm[idx + i] < 0 && pcm[idx + i - 1] >= 0))) zcr++
             }
             if (sqrt(frameEnergy / frameSize) > 160.0) {
-                for (b in BANDS.indices) {
-                    acc[b] += ln(1.0 + goertzel(pcm, idx, frameSize, BANDS[b])).toFloat()
-                }
+                for (b in BANDS.indices) acc[b] += ln(1.0 + goertzel(pcm, idx, frameSize, BANDS[b])).toFloat()
                 acc[BANDS.size] += (zcr.toFloat() / frameSize) * 10f
                 frames++
             }
@@ -131,9 +118,7 @@ object VoicePrintMatcher {
         var norm = 0f
         for (v in acc) norm += v * v
         norm = sqrt(norm)
-        if (norm > 1e-6f) {
-            for (i in acc.indices) acc[i] /= norm
-        }
+        if (norm > 1e-6f) for (i in acc.indices) acc[i] /= norm
         return acc
     }
 
@@ -141,14 +126,11 @@ object VoicePrintMatcher {
         val k = (0.5 + (n * freq) / SAMPLE_RATE).toInt()
         val omega = (2.0 * PI * k) / n
         val coeff = 2.0 * cos(omega)
-        var q0 = 0.0
-        var q1 = 0.0
-        var q2 = 0.0
+        var q0 = 0.0; var q1 = 0.0; var q2 = 0.0
         for (i in 0 until n) {
             val w = 0.54 - 0.46 * cos((2.0 * PI * i) / (n - 1))
             q0 = coeff * q1 - q2 + pcm[offset + i] * w
-            q2 = q1
-            q1 = q0
+            q2 = q1; q1 = q0
         }
         return abs(q1 * q1 + q2 * q2 - q1 * q2 * coeff)
     }

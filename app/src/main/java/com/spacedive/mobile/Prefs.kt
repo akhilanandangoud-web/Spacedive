@@ -6,11 +6,17 @@ object Prefs {
     private const val NAME = "spacedive_prefs"
     private fun sp(ctx: Context) = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
+    fun getGroqApiKey(ctx: Context): String = sp(ctx).getString("groq_api_key", "") ?: ""
+    fun setGroqApiKey(ctx: Context, key: String) { sp(ctx).edit().putString("groq_api_key", key.trim()).apply() }
+
     fun getApiKey(ctx: Context): String = sp(ctx).getString("api_key", "") ?: ""
     fun setApiKey(ctx: Context, key: String) { sp(ctx).edit().putString("api_key", key.trim()).apply() }
 
-    fun getProvider(ctx: Context): String = sp(ctx).getString("provider", "gemini") ?: "gemini"
+    fun getProvider(ctx: Context): String = sp(ctx).getString("provider", "groq") ?: "groq"
     fun setProvider(ctx: Context, provider: String) { sp(ctx).edit().putString("provider", provider).apply() }
+
+    fun isGroqVoiceEnabled(ctx: Context): Boolean = sp(ctx).getBoolean("groq_voice_enabled", true)
+    fun setGroqVoiceEnabled(ctx: Context, enabled: Boolean) { sp(ctx).edit().putBoolean("groq_voice_enabled", enabled).apply() }
 
     fun getSpeed(ctx: Context): String = sp(ctx).getString("speed", "fast") ?: "fast"
     fun setSpeed(ctx: Context, speed: String) { sp(ctx).edit().putString("speed", speed).apply() }
