@@ -15,6 +15,7 @@ import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,7 +34,11 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
         var instance: SpaceDiveAccessibilityService? = null
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val errHandler = CoroutineExceptionHandler { _, t ->
+        overlay?.setWorking(false)
+        overlay?.updateStatus("Error: ${t.message?.take(36) ?: "retry"}")
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + errHandler)
     private var overlay: FloatingOverlayManager? = null
     private var agent: VisionAgentEngine? = null
     private var activeJob: Job? = null
@@ -44,8 +49,8 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        refreshAppIndex()
-        initTts()
+        try { refreshAppIndex() } catch (_: Throwable) {}
+        try { initTts() } catch (_: Throwable) {}
         agent = VisionAgentEngine(this, this)
         overlay = FloatingOverlayManager(
             context = this,
@@ -78,25 +83,23 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     fun reloadVoiceSettings() {
         val engine = tts ?: return
         if (!ttsReady) return
-        val savedName = Prefs.getTtsVoiceName(this)
-        val voices = try { engine.voices } catch (_: Throwable) { null }
-        val chosen = if (savedName.isNotBlank()) {
-            voices?.firstOrNull { it.name == savedName }
-        } else {
-            voices?.firstOrNull { it.locale.language == "te" }
-                ?: voices?.firstOrNull { it.locale.language == "en" && it.locale.country == "IN" }
-        }
-        if (chosen != null) {
-            try { engine.voice = chosen } catch (_: Throwable) {}
-        } else {
-            try { engine.language = Locale("en", "IN") } catch (_: Throwable) {}
-        }
-        when (Prefs.getVoicePreset(this)) {
-            "Deep" -> { engine.setPitch(0.82f); engine.setSpeechRate(0.98f) }
-            "Bright" -> { engine.setPitch(1.18f); engine.setSpeechRate(1.06f) }
-            "Fast" -> { engine.setPitch(1.02f); engine.setSpeechRate(1.28f) }
-            else -> { engine.setPitch(1.0f); engine.setSpeechRate(1.05f) }
-        }
+        try {
+            val savedName = Prefs.getTtsVoiceName(this)
+            val voices = try { engine.voices } catch (_: Throwable) { null }
+            val chosen = if (savedName.isNotBlank()) {
+                voices?.firstOrNull { it.name == savedName }
+            } else {
+                voices?.firstOrNull { it.locale.language == "te" }
+                    ?: voices?.firstOrNull { it.locale.language == "en" && it.locale.country == "IN" }
+            }
+            if (chosen != null) engine.voice = chosen else engine.language = Locale("en", "IN")
+            when (Prefs.getVoicePreset(this)) {
+                "Deep" -> { engine.setPitch(0.82f); engine.setSpeechRate(0.98f) }
+                "Bright" -> { engine.setPitch(1.18f); engine.setSpeechRate(1.06f) }
+                "Fast" -> { engine.setPitch(1.02f); engine.setSpeechRate(1.28f) }
+                else -> { engine.setPitch(1.0f); engine.setSpeechRate(1.05f) }
+            }
+        } catch (_: Throwable) {}
     }
 
     fun speak(text: String) {
@@ -113,7 +116,12 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     fun runGoal(goal: String) {
         activeJob?.cancel()
         agent?.cancel()
-        activeJob = scope.launch { agent?.runGoal(goal) }
+        activeJob = scope.launch {
+            try { agent?.runGoal(goal) } catch (t: Throwable) {
+                setWorking(false)
+                updateStatus("Error: ${t.message?.take(36) ?: "retry"}")
+            }
+        }
     }
 
     fun stopGoal() {
@@ -123,17 +131,19 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     }
 
     fun getScreenSize(): Pair<Int, Int> {
-        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val b = wm.currentWindowMetrics.bounds
-            b.width() to b.height()
-        } else {
-            @Suppress("DEPRECATION")
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            dm.widthPixels to dm.heightPixels
-        }
+        return try {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.currentWindowMetrics.bounds
+                b.width().coerceAtLeast(1) to b.height().coerceAtLeast(1)
+            } else {
+                @Suppress("DEPRECATION")
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(dm)
+                dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+            }
+        } catch (_: Throwable) { 1080 to 2400 }
     }
 
     fun normToPx(nx: Double, ny: Double): Pair<Float, Float> {
@@ -155,99 +165,116 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
     }
 
     fun openAppByName(query: String): String {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) return "Empty app name"
-        if (appIndex.isEmpty()) refreshAppIndex()
-        val pkg = appIndex[q]
-            ?: appIndex.entries.firstOrNull { it.key.startsWith(q) }?.value
-            ?: appIndex.entries.firstOrNull { it.key.contains(q) }?.value
-            ?: return "App not found: $query"
-        val launch = packageManager.getLaunchIntentForPackage(pkg) ?: return "Cannot launch $query"
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        startActivity(launch)
-        return "Opened $query"
+        return try {
+            val q = query.trim().lowercase()
+            if (q.isEmpty()) return "Empty app name"
+            if (appIndex.isEmpty()) refreshAppIndex()
+            val pkg = appIndex[q]
+                ?: appIndex.entries.firstOrNull { it.key.startsWith(q) }?.value
+                ?: appIndex.entries.firstOrNull { it.key.contains(q) }?.value
+                ?: return "App not found: $query"
+            val launch = packageManager.getLaunchIntentForPackage(pkg) ?: return "Cannot launch $query"
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launch)
+            "Opened $query"
+        } catch (_: Throwable) { "Could not open $query" }
     }
 
-    fun performBack() { performGlobalAction(GLOBAL_ACTION_BACK) }
-    fun performHome() { performGlobalAction(GLOBAL_ACTION_HOME) }
-    fun performRecents() { performGlobalAction(GLOBAL_ACTION_RECENTS) }
+    fun performBack() { try { performGlobalAction(GLOBAL_ACTION_BACK) } catch (_: Throwable) {} }
+    fun performHome() { try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Throwable) {} }
+    fun performRecents() { try { performGlobalAction(GLOBAL_ACTION_RECENTS) } catch (_: Throwable) {} }
 
     fun tapPx(x: Float, y: Float) {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 55L)
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        try {
+            val (w, h) = getScreenSize()
+            val cx = x.coerceIn(1f, (w - 1).toFloat())
+            val cy = y.coerceIn(1f, (h - 1).toFloat())
+            val path = Path().apply { moveTo(cx, cy) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 55L)
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        } catch (_: Throwable) {}
     }
 
     fun swipeNormalized(x1: Double, y1: Double, x2: Double, y2: Double, durationMs: Long = 260L) {
-        val (sx, sy) = normToPx(x1, y1)
-        val (ex, ey) = normToPx(x2, y2)
-        val path = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(120L, 900L))
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        try {
+            val (sx, sy) = normToPx(x1, y1)
+            val (ex, ey) = normToPx(x2, y2)
+            val path = Path().apply { moveTo(sx.coerceAtLeast(1f), sy.coerceAtLeast(1f)); lineTo(ex.coerceAtLeast(1f), ey.coerceAtLeast(1f)) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(120L, 900L))
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        } catch (_: Throwable) {}
     }
 
     private fun isVoiceOrMicNode(node: AccessibilityNodeInfo): Boolean {
-        val label = ((node.text?.toString() ?: "") + " " + (node.contentDescription?.toString() ?: "") + " " + (node.viewIdResourceName ?: "")).lowercase()
-        return label.contains("voice") || label.contains("mic") || label.contains("speak") || label.contains("assistant")
+        return try {
+            val label = ((node.text?.toString() ?: "") + " " + (node.contentDescription?.toString() ?: "") + " " + (node.viewIdResourceName ?: "")).lowercase()
+            label.contains("voice") || label.contains("mic") || label.contains("speak") || label.contains("assistant")
+        } catch (_: Throwable) { false }
     }
 
     fun tapNodeByText(target: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val q = target.trim().lowercase()
-        if (q.isEmpty()) return false
-        var best: AccessibilityNodeInfo? = null
-        fun walk(n: AccessibilityNodeInfo?) {
-            if (n == null || best != null) return
-            if (!isVoiceOrMicNode(n)) {
-                val txt = (n.text?.toString() ?: "").lowercase()
-                val desc = (n.contentDescription?.toString() ?: "").lowercase()
-                if (txt.contains(q) || desc.contains(q)) { best = n; return }
+        return try {
+            val root = rootInActiveWindow ?: return false
+            val q = target.trim().lowercase()
+            if (q.isEmpty()) return false
+            var best: AccessibilityNodeInfo? = null
+            fun walk(n: AccessibilityNodeInfo?) {
+                if (n == null || best != null) return
+                if (!isVoiceOrMicNode(n)) {
+                    val txt = (n.text?.toString() ?: "").lowercase()
+                    val desc = (n.contentDescription?.toString() ?: "").lowercase()
+                    if (txt.contains(q) || desc.contains(q)) { best = n; return }
+                }
+                for (i in 0 until n.childCount) walk(n.getChild(i))
             }
-            for (i in 0 until n.childCount) walk(n.getChild(i))
-        }
-        walk(root)
-        val found = best ?: return false
-        var cur: AccessibilityNodeInfo? = found
-        while (cur != null) {
-            if (cur.isClickable) { cur.performAction(AccessibilityNodeInfo.ACTION_CLICK); return true }
-            cur = cur.parent
-        }
-        val r = Rect()
-        found.getBoundsInScreen(r)
-        if (!r.isEmpty) {
-            showTapHighlight(r.exactCenterX(), r.exactCenterY())
-            tapPx(r.exactCenterX(), r.exactCenterY())
-            return true
-        }
-        return false
+            walk(root)
+            val found = best ?: return false
+            var cur: AccessibilityNodeInfo? = found
+            while (cur != null) {
+                if (cur.isClickable) { cur.performAction(AccessibilityNodeInfo.ACTION_CLICK); return true }
+                cur = cur.parent
+            }
+            val r = Rect()
+            found.getBoundsInScreen(r)
+            if (!r.isEmpty) {
+                showTapHighlight(r.exactCenterX(), r.exactCenterY())
+                tapPx(r.exactCenterX(), r.exactCenterY())
+                return true
+            }
+            false
+        } catch (_: Throwable) { false }
     }
 
     suspend fun quickLocalSearch(query: String): Boolean {
-        val q = query.trim()
-        if (q.isEmpty()) return false
-        val root = rootInActiveWindow ?: return false
+        return try {
+            val q = query.trim()
+            if (q.isEmpty()) return false
+            val root = rootInActiveWindow ?: return false
 
-        var editNode = findFirstEditable(root)
-        if (editNode == null) {
-            val trigger = findSearchTrigger(root) ?: return false
-            val r = Rect()
-            trigger.getBoundsInScreen(r)
-            if (trigger.isClickable) trigger.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            else if (!r.isEmpty) tapPx(r.exactCenterX(), r.exactCenterY())
-            delay(450L)
-            editNode = rootInActiveWindow?.let { findFirstEditable(it) }
-        }
-        if (editNode == null) return false
-        setNodeTextAndSubmit(editNode, q, true)
-        return true
+            var editNode = findFirstEditable(root)
+            if (editNode == null) {
+                val trigger = findSearchTrigger(root) ?: return false
+                val r = Rect()
+                trigger.getBoundsInScreen(r)
+                if (trigger.isClickable) trigger.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                else if (!r.isEmpty) tapPx(r.exactCenterX(), r.exactCenterY())
+                delay(450L)
+                editNode = rootInActiveWindow?.let { findFirstEditable(it) }
+            }
+            if (editNode == null) return false
+            setNodeTextAndSubmit(editNode, q, true)
+            true
+        } catch (_: Throwable) { false }
     }
 
     fun typeTextInFocusedOrSearch(text: String, submit: Boolean): String {
-        val root = rootInActiveWindow ?: return "No active window"
-        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
-            ?: return "No text input found"
-        setNodeTextAndSubmit(target, text, submit)
-        return "Typed $text"
+        return try {
+            val root = rootInActiveWindow ?: return "No active window"
+            val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+                ?: return "No text input found"
+            setNodeTextAndSubmit(target, text, submit)
+            "Typed $text"
+        } catch (_: Throwable) { "Typing failed" }
     }
 
     private fun setNodeTextAndSubmit(node: AccessibilityNodeInfo, text: String, submit: Boolean) {
@@ -331,36 +358,40 @@ class SpaceDiveAccessibilityService : AccessibilityService() {
                     }
                 )
             }
+        } catch (_: Throwable) {
+            null
         } finally {
             overlay?.setBarHiddenForCapture(false)
         }
     }
 
     fun dumpCompactUiTree(maxItems: Int = 35): String {
-        val root = rootInActiveWindow ?: return ""
-        val (w, h) = getScreenSize()
-        val lines = mutableListOf<String>()
-        fun walk(node: AccessibilityNodeInfo?) {
-            if (node == null || lines.size >= maxItems) return
-            val label = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
-            if (label.isNotEmpty() && (node.isClickable || node.isEditable || node.isVisibleToUser)) {
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                if (!r.isEmpty) {
-                    val cx = ((r.centerX().toDouble() / w) * 1000).toInt().coerceIn(0, 1000)
-                    val cy = ((r.centerY().toDouble() / h) * 1000).toInt().coerceIn(0, 1000)
-                    val tag = when {
-                        isVoiceOrMicNode(node) -> "[MIC-DO-NOT-TAP]"
-                        node.isEditable -> "[INPUT]"
-                        node.isClickable -> "[BTN]"
-                        else -> "[TXT]"
+        return try {
+            val root = rootInActiveWindow ?: return ""
+            val (w, h) = getScreenSize()
+            val lines = mutableListOf<String>()
+            fun walk(node: AccessibilityNodeInfo?) {
+                if (node == null || lines.size >= maxItems) return
+                val label = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
+                if (label.isNotEmpty() && (node.isClickable || node.isEditable || node.isVisibleToUser)) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    if (!r.isEmpty) {
+                        val cx = ((r.centerX().toDouble() / w) * 1000).toInt().coerceIn(0, 1000)
+                        val cy = ((r.centerY().toDouble() / h) * 1000).toInt().coerceAtLeast(0).coerceAtMost(1000)
+                        val tag = when {
+                            isVoiceOrMicNode(node) -> "[MIC-DO-NOT-TAP]"
+                            node.isEditable -> "[INPUT]"
+                            node.isClickable -> "[BTN]"
+                            else -> "[TXT]"
+                        }
+                        lines.add("$tag \"${label.take(45)}\" @($cx,$cy)")
                     }
-                    lines.add("$tag \"${label.take(45)}\" @($cx,$cy)")
                 }
+                for (i in 0 until node.childCount) walk(node.getChild(i))
             }
-            for (i in 0 until node.childCount) walk(node.getChild(i))
-        }
-        walk(root)
-        return lines.joinToString("\n")
+            walk(root)
+            lines.joinToString("\n")
+        } catch (_: Throwable) { "" }
     }
 }
