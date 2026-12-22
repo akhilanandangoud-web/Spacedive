@@ -553,7 +553,8 @@ class FloatingOverlayManager(
                             isBlocked = { isMediaOrCallBlocking() },
                             maxWaitForSpeechMs = 8000L,
                             maxUtteranceMs = 5500L,
-                            onHearingSpeech = { showLiveCaption("🎙 Listening...", COLOR_GREEN, 2000L) }
+                            onHearingSpeech = { showLiveCaption("🎙 Listening...", COLOR_GREEN, 2000L) },
+                            onMicMuted = { showLiveCaption("Open SpaceDive & tap Save & Launch", COLOR_RED, 3500L) }
                         ) ?: continue
 
                         if (!VoicePrintMatcher.matchesEnrolledPcm(context, pcm)) {
@@ -670,6 +671,7 @@ class FloatingOverlayManager(
                         handleRecognizedText(lastHeardPartial, wasSingle)
                         return
                     }
+                    if (wasSingle) updateStatus("Speech err: $error")
                     if (Prefs.isHandsFreeEnabled(context) && !isWorking) scheduleHandsFreeRestart(500L)
                     else setIndicatorState(State.PAUSED)
                 }

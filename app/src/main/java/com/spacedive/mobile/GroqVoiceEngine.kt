@@ -32,19 +32,18 @@ object GroqVoiceEngine {
         isBlocked: () -> Boolean,
         maxWaitForSpeechMs: Long = 10000L,
         maxUtteranceMs: Long = 5500L,
-        onHearingSpeech: () -> Unit = {}
+        onHearingSpeech: () -> Unit = {},
+        onMicMuted: () -> Unit = {}
     ): ShortArray? {
         val chunkSamples = SAMPLE_RATE / 10
         val minBuf = try {
-            AudioRecord.getMinBufferSize(
-                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-            )
+            AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         } catch (_: Throwable) { -1 }
         if (minBuf <= 0) return null
 
         val recorder = try {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
+                MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
                 max(minBuf * 2, chunkSamples * 4)
             )
@@ -57,11 +56,14 @@ object GroqVoiceEngine {
 
         val chunk = ShortArray(chunkSamples)
         val rawPcm = ByteArrayOutputStream(SAMPLE_RATE * 4)
-        val preRoll = ArrayList<ShortArray>(3)
+        val preRoll = ArrayList<ShortArray>(4)
         var speaking = false
         var silenceChunks = 0
+        var zeroChunks = 0
         var waitedMs = 0L
         var speechMs = 0L
+        var noiseFloor = 40.0
+        var calibrated = false
 
         fun appendSamples(buf: ShortArray, count: Int) {
             for (i in 0 until count) {
@@ -79,10 +81,25 @@ object GroqVoiceEngine {
                 if (n <= 0) break
                 val rms = computeRms(chunk, n)
 
+                if (rms < 0.5) {
+                    zeroChunks++
+                    if (zeroChunks >= 20 && !speaking) {
+                        try { onMicMuted() } catch (_: Throwable) {}
+                        return null
+                    }
+                } else {
+                    zeroChunks = 0
+                }
+
                 if (!speaking) {
-                    if (preRoll.size >= 3) preRoll.removeAt(0)
+                    if (!calibrated && rms > 1.0) {
+                        noiseFloor = (noiseFloor * 0.7) + (rms * 0.3)
+                        if (waitedMs >= 300L) calibrated = true
+                    }
+                    val startThresh = max(90.0, noiseFloor * 2.1)
+                    if (preRoll.size >= 4) preRoll.removeAt(0)
                     preRoll.add(chunk.copyOf(n))
-                    if (rms > 290.0) {
+                    if (rms > startThresh) {
                         speaking = true
                         silenceChunks = 0
                         try { onHearingSpeech() } catch (_: Throwable) {}
@@ -95,9 +112,10 @@ object GroqVoiceEngine {
                 } else {
                     appendSamples(chunk, n)
                     speechMs += 100L
-                    if (rms < 210.0) {
+                    val endThresh = max(65.0, noiseFloor * 1.5)
+                    if (rms < endThresh) {
                         silenceChunks++
-                        if (silenceChunks >= 8 && speechMs >= 500L) break
+                        if (silenceChunks >= 8 && speechMs >= 450L) break
                     } else {
                         silenceChunks = 0
                     }
@@ -113,7 +131,7 @@ object GroqVoiceEngine {
 
         val bytes = rawPcm.toByteArray()
         val sampleCount = bytes.size / 2
-        if (!speaking || sampleCount < SAMPLE_RATE / 3) return null
+        if (!speaking || sampleCount < SAMPLE_RATE / 4) return null
         return ShortArray(sampleCount) { i ->
             val lo = bytes[i * 2].toInt() and 0xFF
             val hi = bytes[i * 2 + 1].toInt() shl 8

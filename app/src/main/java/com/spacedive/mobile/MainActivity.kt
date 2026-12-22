@@ -197,6 +197,7 @@ class MainActivity : AppCompatActivity() {
             val svc = SpaceDiveAccessibilityService.instance
             if (svc != null) {
                 svc.reloadVoiceSettings()
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) { MicForegroundService.start(this) }
                 svc.showFloatingBar()
                 Toast.makeText(this, "SpaceDive v3.1 (Groq) Active!", Toast.LENGTH_SHORT).show()
             } else {
@@ -221,7 +222,7 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
-    override fun onResume() { super.onResume(); refreshStatus() }
+    override fun onResume() { super.onResume(); if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED && Prefs.isHandsFreeEnabled(this)) { MicForegroundService.start(this) }; refreshStatus() }
     override fun onDestroy() { try { previewTts?.shutdown() } catch (_: Throwable) {}; super.onDestroy() }
 
     private fun darkAdapter(items: List<String>): ArrayAdapter<String> =
